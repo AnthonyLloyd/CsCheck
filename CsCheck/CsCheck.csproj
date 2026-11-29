@@ -49,7 +49,7 @@ Fixed Check.Equality to still run when time is set below three.
         <PackageValidationBaselineVersion>5.0.1</PackageValidationBaselineVersion>
     </PropertyGroup>
     <ItemGroup>
-        <PackageReference Include="Meziantou.Analyzer" Version="3.0.341" PrivateAssets="All" />
+        <PackageReference Include="Meziantou.Analyzer" Version="3.0.342" PrivateAssets="All" />
         <None Include="../CsCheck.png" Pack="true" PackagePath="" Visible="False" />
         <None Include="../README.md" Pack="true" PackagePath="" Visible="False" />
         <None Include="../llms.txt" Pack="true" PackagePath="" Visible="False" />
