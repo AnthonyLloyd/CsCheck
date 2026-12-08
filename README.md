@@ -1,8 +1,8 @@
 # CsCheck
 [![CI](https://github.com/AnthonyLloyd/CsCheck/actions/workflows/main.yml/badge.svg?branch=master)](https://github.com/AnthonyLloyd/CsCheck/actions/workflows/main.yml)
-[![NuGet](https://img.shields.io/nuget/v/CsCheck.svg?logo=nuget)](https://www.nuget.org/packages/CsCheck/)
-[![Downloads](https://img.shields.io/nuget/dt/CsCheck.svg)](https://www.nuget.org/packages/CsCheck/) 
-[![Skills](https://img.shields.io/badge/skills-v0.1.2-blueviolet.svg)](https://github.com/AnthonyLloyd/CsCheck/tree/master/plugins/cscheck/README.md)
+[![NuGet](https://img.shields.io/nuget/v/CsCheck.svg?logo=nuget&label=NuGet)](https://www.nuget.org/packages/CsCheck/)
+[![Downloads](https://img.shields.io/nuget/dt/CsCheck?logo=nuget&label=Downloads)](https://www.nuget.org/packages/CsCheck/) 
+[![Skills](https://img.shields.io/badge/Skills-v0.1.2-blueviolet.svg)](https://github.com/AnthonyLloyd/CsCheck/tree/master/plugins/cscheck/README.md)
 [![AOT](https://img.shields.io/badge/AOT-compatible-brightgreen.svg)](https://github.com/AnthonyLloyd/CsCheck)
 
 
