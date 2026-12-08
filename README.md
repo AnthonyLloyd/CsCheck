@@ -1,9 +1,9 @@
 # CsCheck
-[![CI](https://github.com/AnthonyLloyd/CsCheck/actions/workflows/main.yml/badge.svg?branch=master)](https://github.com/AnthonyLloyd/CsCheck/actions/workflows/main.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/AnthonyLloyd/CsCheck/main.yml?branch=master&label=CI&color=brightgreen&logo=github&logoColor=white)](https://github.com/AnthonyLloyd/CsCheck/actions/workflows/main.yml)
 [![NuGet](https://img.shields.io/nuget/v/CsCheck.svg?logo=nuget&label=NuGet)](https://www.nuget.org/packages/CsCheck/)
 [![Downloads](https://img.shields.io/nuget/dt/CsCheck?logo=nuget&label=Downloads)](https://www.nuget.org/packages/CsCheck/) 
 [![Skills](https://img.shields.io/badge/Skills-v0.1.2-purple.svg?logo=anthropic)](https://github.com/AnthonyLloyd/CsCheck/tree/master/plugins/cscheck/README.md)
-[![AOT](https://img.shields.io/badge/AOT-compatible-brightgreen.svg)](https://github.com/AnthonyLloyd/CsCheck)
+[![AOT](https://img.shields.io/badge/AOT-compatible-green.svg?logo=dotnet)](https://github.com/AnthonyLloyd/CsCheck)
 
 
 CsCheck is a C# random testing library inspired by QuickCheck.
