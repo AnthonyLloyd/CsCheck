@@ -2,110 +2,193 @@
 name: finding-test-gaps
 description: >-
   Measures what C# unit tests don't check, with any test framework, CsCheck or not:
-  code coverage for code no test runs, and a sweep of hand-picked mutants, compiled
-  and run without editing the repo, for code the tests run but don't check. Use when
-  asked how good the tests are or what they miss, e.g. "how good are the tests for
-  LruCache", "what's untested in this project", "mutation test this method", "what do
-  the tests on my branch miss", "do these tests actually check anything". It takes a
-  test project, a source file, types or members, or a branch to compare with. To hunt
-  for the bugs themselves, use closing-test-gaps, and to write the tests,
-  writing-cscheck-tests.
+  code coverage for code no test runs, and a sweep of mutants, compiled and run with
+  no edit to the repo, for code the tests run but don't check. Use when asked how good
+  the tests are or what they miss, e.g. "how good are the tests for LruCache", "is it
+  tested enough", "do we need more tests", "what's untested in this project",
+  "mutation test this method", "what do the tests on my branch miss", "do these tests
+  actually check anything", or to check that a new test fails on a planted bug. Use it,
+  or offer it, before you say that code needs no more tests. It takes a test project,
+  a source file, types or members, or a branch to compare with. To hunt for the bugs
+  themselves, use closing-test-gaps, and to write the tests, writing-cscheck-tests.
 license: Apache-2.0
-compatibility: Needs the .NET 10 SDK or later, since the tools are C# file-based apps, NuGet access on their first run, and git to compare with a branch and for the use counts and callers. For SDK-style C# test projects on VSTest or Microsoft.Testing.Platform.
+compatibility: Needs the .NET 10 SDK or later, since the tools are C# file-based apps, NuGet access on their first run, and git to compare with a branch and for the use counts and callers. For SDK-style C# test projects on .NET 8 or later, on VSTest or Microsoft.Testing.Platform, with NUnit, xUnit, MSTest or TUnit. The mutants run in warm workers, in milliseconds for each mutant that dies.
 ---
 
-# Measuring what the tests don't check
+# Measure what the tests don't check
 
 Two measures, each for a different kind of gap:
 
-1. **Coverage**, one run of the test project with coverage on: code no test runs.
-2. **Mutants**, minutes per file: code the tests run but don't check. A mutant is a small bug written into the code, such as a dropped condition or swapped arguments. A mutant no test fails on is a bug the tests would miss.
+1. **Coverage**: the code that no test runs.
+2. **Mutants**: the code that the tests run but don't check. A mutant is a small bug in a copy of the code, such as a dropped condition or swapped arguments. A mutant that no test fails on is a bug that the tests would miss.
 
-They show how good the tests are, where new tests should go, and whether a new test checks anything. They don't find bugs by themselves: bugs come from reading the code and from properties, as closing-test-gaps describes, though the sweep's reading turns up candidates too. Both suit pure logic with fast, deterministic unit tests, not functional or regression tests, or tests that need a database, the network or real timers.
+They show how good the tests are, where new tests should go, and whether a new test checks anything. They don't find bugs by themselves. Bugs come from a close read of the code and from properties, as closing-test-gaps describes, though the code that you read for the sweep shows candidates too.
 
-The tools are three C# file-based apps in this skill's `scripts` folder, written `<skill>/scripts/` below. Run each with `dotnet run --file`, as below: without `--file`, a project file in the current folder is built or run instead. The first run of each compiles it in a few seconds, and `mutants.cs` and `candidates.cs` restore Roslyn from NuGet then. `dotnet` takes its SDK from the `global.json` above the folder it runs in, so in a repo whose `global.json` pins SDK 8 or 9, run the tools from another folder: `mutants.cs` and `candidates.cs` then take the repo as `--root <repo>`, and `mutants.cs` builds it with the repo's own SDK. Keep reports, plans and logs in a scratch folder outside the repo, written `<scratch>` below, and send long output to a log file there rather than reading it all.
+Both need tests that give the same result on each run and are fast, since a sweep runs them once for each mutant. Code with I/O or time suits them when its tests use fakes, such as a fake clock, server or client. Functional and regression tests, and tests that call a real database or service, don't suit them. When a test waits for a real timeout, each mutant that stops the signal costs that wait.
+
+The tools are C# file-based apps in this skill's `scripts` folder, which this file calls `<skill>/scripts/`. `mutants.cs` runs a spec of mutants, and it runs `candidates.cs`, `uncovered.cs` and `worker.cs` itself. `uncovered.cs` also reads a coverage report alone. Run each tool with `dotnet run --file`. Without `--file`, `dotnet run` builds or runs a project file in the current folder. The first run of each tool compiles it in a few seconds and restores Roslyn from NuGet.
+
+`dotnet` takes its SDK from the `global.json` above the folder that it runs in, and a repo's `global.json` can pin SDK 8 or 9. So run the tools from a scratch folder outside the repo, which this file calls `<scratch>`. Give each spec's `testProject` as a full path, so that the run builds the repo with the repo's own SDK. Keep reports, plans and logs in `<scratch>`, and send long output to a log file there.
 
 ## 0. Scope and cost
 
-- Settle what was asked. A question such as "how good are the tests" wants a report: measure, report the gaps, and offer the tests they need with what those would take. Write tests only when the request asks for them, or the user agrees.
-- Settle the scope: files, types or members, or the members a branch changed (`--since`, step 1). The inputs in scope are everything the code must support, by its types, docs and validation, which for general-purpose code is more than its callers pass today.
-- Coverage costs one run of the test project, so always start with it, in the background where your agent allows, and read the code and its tests while it runs.
-- A sweep takes about 2 to 3 s of wall time a mutant, with four running at once and the survivors' rerun included: 3 to 7 minutes a file in the trials, and 25 to 45 for a session with its tests. Count the candidates with `candidates.cs` (step 2): its line that starts `Wrote` says how many it lists. For more than a few hundred, ask before sweeping: say what it will cost, and offer to start with the members with the most logic and callers.
+- Settle what was asked. A question such as "how good are the tests" wants a report: measure, report the gaps, and offer the tests that they need, with what those would take. Write tests only when the request asks for them, or the user agrees.
+- Settle the scope: files, types or members, or the files that a branch changed. The inputs in scope are everything that the code must support, by its types, docs and validation. For general-purpose code, that is more than its callers pass today.
+- For a branch, `git diff --name-only --merge-base <ref>` and `git ls-files --others --exclude-standard` list the files that it changed. Take the source files, not the tests. After the first run, `uncovered.cs --since` gives the changed members (step 2).
+- The mutants run warm. In the validation sweeps, the mutants of one file, from 37 to 371 of them, took 13 s to 5 minutes. Most of that time went to new workers: for the survivors, for code behind a cache, and for static initialisers, which run once in a process. A mutant that can't go behind the switch, such as a change to a signature or a const, runs cold, at about one compile and one test run, up to 8 at once. The run gives the time that each phase should take.
+- Run the whole scope, and don't ask first. If the cold runs of the first run are long (step 1), split the scope. First name the members with the most logic and callers in the spec's `members`. Then delete `members` and run the spec again: the cold kills of the first run stay, so only the rest run.
+- A long table in an initialiser runs mostly cold, since each of its mutants copies the whole table (spec.md). So leave its member out of the first run, and judge its survivors as a group (step 4).
+- In a long session, or for a request only to measure, run the steps in a subagent. Give it the scope, the test project, the scratch folder and the path of this file, not the skill's name, since an installed copy of the skill can be another version. Tell it to give its report as its reply, and keep only that. The sweep file (step 1) holds the plan, so after a compaction, read it again, not the cards.
+- For code that other test projects test too, the mutants that this project's tests miss need a second spec with each other project (spec.md).
 
-## 1. Coverage
+## 1. The first run
+
+Write a spec in `<scratch>` with the test project, the filter of the files' own tests, and the files. One spec covers every file in scope:
+
+```json
+{
+  "testProject": "D:/repo/tests/MyLib.Tests",
+  "filter": "FullyQualifiedName~CalendarTests|FullyQualifiedName~HolidayTests",
+  "files": ["src/MyLib/Calendar.cs", "src/MyLib/Holidays.cs"]
+}
+```
+
+[spec.md](references/spec.md) gives each field of a spec. Write the spec with the tool that writes files, and run it:
 
 ```
-dotnet test -c Release <test project> --collect "Code Coverage;Format=cobertura" --results-directory <scratch>/coverage-1
-dotnet run --file <skill>/scripts/uncovered.cs -- <scratch>/coverage-1 [<file or type names, or partial paths>] [--since <ref>]
+dotnet run --file <skill>/scripts/mutants.cs -- <scratch>/<name>.json
 ```
 
-For a test project with several target frameworks, add `-f <framework>` to the first command to run one. A Microsoft.Testing.Platform project, such as one using TUnit, collects the same report from its test app: `dotnet run -c Release --project <test project> -f <framework> -- --coverage --coverage-output-format cobertura --results-directory <scratch>/coverage-1`, where `-f` is needed only for several target frameworks. Collect each run into a new folder (`coverage-2` and so on), since `uncovered.cs` merges every report under the folder. Given file names, it prints each file's lines not run, its branches partly taken and its members; given none, it ranks the files; given `--since <ref>`, it shows the changed lines no test ran, in the named files if any, by file name rather than type. Read [coverage.md](references/coverage.md) for what the output means and the blind spots.
+The run:
+1. lists the code mutants of each member of the files, with `candidates.cs`;
+2. builds the test project, and runs each code mutant and each mutant of the spec against the tests that run its code;
+3. when there is no sweep file, `<name>.sweep.md`, beside the spec, collects coverage into `<name>.coverage` and starts the sweep table in the sweep file, with a row for each member. `<name>.uncovered.txt` beside it gives each member's lines that no test runs and its callers, with the arguments that each passes;
+4. fills in each member's band and code mutants in the sweep file, and gives a card for each survivor and the members by band.
 
-- Code no test runs needs a test before a mutant can say anything about it, and so do lines no test runs inside a member that does run, such as a branch for a holiday. Say what the code does and whether a caller depends on it, and test what matters. Make the first test an oracle or a property, not one example that runs every line: in one planted case, a test that ran every line of the method still passed with the bug, which only an input of three or more consecutive dates showed.
-- Here, too, write the properties that reading the code shows are worth having, such as a model, a round trip or an invariant, in code that runs as well as in code that doesn't, as writing-cscheck-tests says. The sweep then measures them along with the old tests, so its survivors are what they all miss. When only measuring, offer them in the report instead.
-- Once those tests are written, collect coverage again into a new folder, so the sweep knows which lines still don't run.
-- Give each block of lines that still doesn't run one of these reasons. That today's callers don't pass an input that reaches it isn't one (step 0).
-  - No input the code must support reaches it. Say whether it's a guard for a state that can't happen, which can stay; dead code, to offer to delete; or a bug, where a wrong condition or caller keeps out the input that should reach it, which goes with the bug candidates.
-  - No test can reach it without changing the production code, such as a method that takes a concrete class that connects to a cache on first use. Name the change that would let a test reach it, such as an interface or a delegate in the class's place.
-  - It isn't worth a test: it only logs, traces or records metrics, or nothing a caller sees depends on it.
+If your agent tells you when a background command finishes, run it in the background with its output sent to `<scratch>/<name>.log`, and read the code and its tests while it runs. Otherwise, run it in the foreground with the longest timeout that your agent allows, since a sweep can take 15 minutes. In a background run, read the log once, a few minutes in, for its line "Testing N mutants cold", which gives the count and the time of the cold runs. That line comes after the warm runs, and only when some mutants run cold. If it isn't there yet, read the log once more when the time on its last line is up. If the cold runs are long, stop the run and split it (step 0). Don't read the log at other times or poll it until the run finishes, since each look costs a turn. Don't edit the library or its tests until it finishes, since the results would be for code that has changed since.
+
+The console gives, in this order:
+- a line for each phase, such as the warm workers, the new workers and the cold runs, with the number of mutants that it starts with and the time that it should take. A survivor of the warm workers runs again in a new worker, so it is in both counts;
+- the results that ask for a fix: an ERROR, a hand-written mutant that doesn't compile, and a kill by other tests than the mutant's `expect`;
+- NO_COVERAGE, by member: the code that no test runs;
+- a card for each survivor, by member, and one line for each survivor of the rest tier (step 4);
+- the results that don't settle their mutants (step 4);
+- the members by band (step 3), and the summary line, with the counts and what the run chose. It counts each mutant that compiled once, by where its last result came from: warm, in a new worker, or cold.
+
+`results.json` in `<name>-run/` beside the spec has every result, and spec.md gives its fields.
+
+## 2. Lines that no test runs
+
+- The code that no test runs needs a test before a mutant can say anything about it. Its mutants are NO_COVERAGE, and its member's band is "no test runs it". The lines that no test runs inside a member that runs need a test too, such as a branch for a holiday. Say what the code does and whether a caller depends on it, and test what matters.
+- Make the first test an oracle or a property, not one example that runs every line. In one planted case, a test that ran every line of the method still passed with the bug. Only an input of three or more consecutive dates showed it.
+- Give each block of lines that no test runs one of these reasons, in its row's "Not run, and why" cell. That today's callers don't pass an input that reaches it isn't one (step 0).
+  - No input that the code must support reaches it. Say whether it's a guard for a state that can't occur, which can stay; dead code, to offer to delete; or a bug, where a wrong condition or caller keeps out the input that should reach it, which goes with the bug candidates.
+  - No test can reach it without a change to the production code, such as a method that takes a concrete class that connects to a cache on first use. Name the change that would let a test reach it, such as an interface or a delegate in the class's place.
+  - It isn't worth a test: it only logs, traces or records metrics, or nothing that a caller sees depends on it. A metric that is the only output of a decision, such as a check's outcome, is worth a test.
   - It needs a test, but the request was only to measure. Name the test.
-- A branch partly taken is a cheap lead: it has an outcome no test has seen.
-- If coverage was the question, stop here and report.
-- Otherwise, start the sweep's table from the latest coverage, with `uncovered.cs`, the files' names and `--sweep <scratch>/sweep.md`. That file gets a row per member, and the output lists each member's callers, which step 2 works from, so keep it in a log in `<scratch>`. `--sweep` needs file names and doesn't take `--since`, so after `--since`, name the changed files. Put the reasons above in the table's "Not run, and why" column.
+- A branch partly taken is a cheap lead: it has an outcome that no test has seen. Its row's "Not run, and why" cell gives its line, and `<name>.uncovered.txt` the share of its branches that ran.
+- For a branch, run `uncovered.cs` on the run's coverage with `--since`, as below. It gives the changed lines that no test ran, the changed lines that aren't code, and the members that the changes are in. Work on those members' rows, and read the changed lines that aren't code, since a changed const or signature can change members that it doesn't name.
 
-## 2. Mutants
+  ```
+  dotnet run --file <skill>/scripts/uncovered.cs -- <scratch>/<name>.coverage --since <ref>
+  ```
 
-Read [mutants.md](references/mutants.md) before writing any: the kinds that found gaps worth a test, the kinds that were only noise, the spec and how a run behaves.
+- If coverage was the question, stop here and report. For a question about a whole project, such as "what's untested in this project", collect coverage alone, into a new folder, since `uncovered.cs` merges each report in the folder. With no file names, `uncovered.cs` ranks the files by their lines not run. [coverage.md](references/coverage.md) gives the command for Microsoft.Testing.Platform, what the output means, and its blind spots.
 
-### Sweep every member
+  ```
+  dotnet test -c Release <test project> --collect "Code Coverage;Format=cobertura" --results-directory <scratch>/coverage
+  dotnet run --file <skill>/scripts/uncovered.cs -- <scratch>/coverage
+  ```
 
-Writing mutants wherever a recipe seems to fit skips whole members, even ones with about 50 call sites. So sweep, don't sample:
+## 3. The bands
 
-1. Take the members from the table step 1 started, in source order: `uncovered.cs` listed each with the uses of its name elsewhere in the repo, its lines not run, and up to four of its uses outside tests and in them, with the arguments each passes. Uses go by name, so a private member shows none and a common name, such as `IsMatch`, can show only other types': find its callers with find-references. When starting from `--since`, the scope is the changed members it printed, and read the changed lines it lists that aren't code, since a changed const or signature can change members it doesn't name.
-2. Sweep every member a caller reaches, directly or through the file's other members, and in a library, such as a shared project or a NuGet package, every public member, whether its callers are in the repo or not yet anywhere (step 0): in trial 2 the public members nothing called yet held 17 survivors worth a test. Take code with puzzled comments early (`WHY?`, `???`, a TODO), since nobody has pinned down what it does. Skip the rest as dead code, offer to delete it, and say so, but check a 0 with find-references first, since reflection, serialisers and DI call members by name, and a collection's lookups call `Equals` and `GetHashCode` without naming them.
-3. Read the member's tests first, to see what they pin down and what they don't: mutants written with the tests in view are far more often real faults the tests miss. Compare the tests' arguments with the production callers', starting from the uses `uncovered.cs` listed: a value every caller passes and no test does, such as a null id, the production tolerance or a flag all callers set, is a common gap. But the callers are the least the tests should cover, not the most (step 0). Then list the candidates, which saves writing each mutant's text by hand:
+Each member's band comes from its hand-written mutants and from one tier of its code mutants: the first tier, or the rest tier when no code mutant of the first tier has a result, such as when none compiled. The first rule that holds gives the band:
 
-   ```
-   dotnet run --file <skill>/scripts/candidates.cs -- <file> --members <Type.member,member> --coverage <scratch>/coverage-N --out <scratch>/<name>.candidates.json
-   ```
+| Band | Rule | What to do |
+|---|---|---|
+| no code mutants | No code mutant of the member compiled, or it has none, and no hand-written mutant of it has a result. | Write its mutants by hand. |
+| no test runs it | No test ran the code of its mutants, in either tier or by hand. | Write a test (step 2). Don't write mutants. |
+| some survive | A mutant of the tier or by hand survived, or only tests that time themselves killed it, or no test ran it in a member that a test runs. Or none of the tier was killed or judged, such as when each one timed out. | Judge the survivors, and the results that don't settle their mutants (step 4). Write their tests first (step 5), then the hand-written mutants, and run the spec again. For a request only to measure, write the hand-written mutants now. |
+| all die | Each mutant of the tier and each hand-written mutant that settled was killed or judged. | Write the hand-written mutants now, if it has none: here, only they can still find a gap. |
 
-   Name the members as `uncovered.cs` printed them, and give it the latest coverage folder. The file it writes holds every candidate in the file whichever members are named, so the ids stay the same from one run to the next. It prints each member's candidates, with an id each, and counts those on lines no test runs, which it leaves out, since they can only survive. Keep every one a caller could see, even where you expect a test to kill it, and skip only what's equivalent, the don't-write list, and boundaries whose two sides can't really be equal, such as on an exact instant. Keep those that may not compile too: `mutants.cs` reports one that doesn't in about a second, which is quicker than sorting them out by hand. For the members whose own logic suits the rest of Stryker.NET's mutations, as mutants.md says, run it again with `--rest` and `--members` naming just those.
+The console lists the members by band, most work first. The "Mutants" cell gives how each tier and the hand-written mutants ended, such as "9 of 12 killed, 2 survived, 1 not reached; rest tier 30 of 41 killed, 11 survived; by hand 1 of 2 killed, 1 survived". "not reached" counts the mutants that no test ran, "unsettled" those with a result that doesn't settle them (step 4), and "judged" those that a verdict kept out. "none compile" says that no code mutant of the member compiled, and "none" says that it has none.
 
-   Then write by hand, for each member, mutants.md's by-hand kinds and those the repo's bug history shows: in the blind trial they were nearly a third of the survivors. Note them in the sweep table's "By hand" column, or why a member has none.
-4. Mutants only change code that's there, so they can't show a missing case: a key no map has, or an enum member one path handles and a parallel path doesn't. Note these as you read, and give them a test over every enum member or key, or one comparing the parallel paths.
-5. While reading, note what a property could check, such as a model, a round trip or an invariant, and anything that looks like a bug. Hunt the bug candidates in step 3, where the survivors can point at more.
-6. Keep the plan in the table step 1 started in `<scratch>/sweep.md`: fill in each member's mutants from the list and by hand, its property (or "none"), and what was skipped and why. Note the missing cases and bug candidates under the headings below it. That way nothing is skipped silently, and no property idea is lost before the tests are written. Write it out whole when you first fill it in, then change it with small edits rather than rewriting it, since in the trials output was the largest cost of a session.
+### Read the tests and the callers
 
-### Run
+- Read a member's tests before you write its mutants or tests, to see what the tests pin down and what they don't. Mutants written with the tests in view are far more often real faults that the tests miss.
+- `<name>.uncovered.txt` gives, under each member, up to 4 of its uses in tests, one for each file. A test class there that the filter leaves out runs only in the rerun of the survivors, which is slower. Add it to the filter before the next run.
+- Compare the tests' arguments with the production callers', which `<name>.uncovered.txt` lists. A value that each caller passes and no test does is a common gap, such as a null id, the production tolerance or a flag that all callers set. But the callers are the least that the tests should cover, not the most (step 0). Uses go by name, and leave out the member's own file. So check these with find-references: a private member, a common name, a member of a type whose name another project also uses, and a 0.
+- A member that nothing calls is dead code: offer to delete it, and write no mutants for it. But check a 0 with find-references first, since reflection, serialisers and DI call members by name, and a collection's lookups call `Equals` and `GetHashCode` without their names. In a library, such as a shared project or a NuGet package, each public member is in scope, whether its callers are in the repo or not yet anywhere: in one trial, the public members that nothing called yet held 17 survivors worth a test.
+- Take code with puzzled comments early (`WHY?`, `???`, a TODO), since nobody has pinned down what it does.
 
-List the mutants in a JSON spec in `<scratch>`, as mutants.md shows, written with your file-writing tool rather than through the shell, whose quoting mangles find text. Set its `candidates` to the file `candidates.cs` wrote, and give each candidate kept by its id alone. For a property from step 1, name it as the `expect` of the mutants it should kill. Run `mutants.cs` from the repo root, or with `--root`, as above:
+### Hand-written mutants
+
+[mutants.md](references/mutants.md) lists the kinds that the code makes, and the kinds that only you can write, since the code can't see what a value means. In the blind trials, hand-written mutants were nearly a third of the survivors worth a test.
+- Write one for each kind on that list that the member has a site for, and for the kinds that the repo's bug history shows. A member with logic gets 1 to 4, and a getter or a forwarder gets none.
+- Add them to the spec's `mutants`, as spec.md shows. A mutant with `"everySite": true` runs at each place where its find occurs, so one idea costs one entry.
+- Note them in the row's "By hand" cell, or why the member has none.
+- Mutants only change code that's there, so they can't show a missing case: a key that no map has, or an enum member that one path handles and a parallel path doesn't. Note these under "Missing cases" in the sweep file, and give them a test over every enum member or key, or one that compares the parallel paths.
+- Note what a property could check, such as a model, a round trip or an invariant, in the "Property" cell, and anything that looks like a bug under "Bug candidates". Hunt the bug candidates in step 4, where the survivors can point at more.
+- Change the sweep file with small edits, and don't write it again whole: output was the largest cost of a session in the trials.
+- Write each `|` in a cell as `\|`. The run doesn't fill in a row that has more or fewer cells than its header, and it names that row.
+
+## 4. Judge the survivors
+
+A survivor shows that the tests can't tell two versions apart. It doesn't show which version is right. Before you name the bug that it stands for, check the docs, the contract that the tests state, and the callers. If the mutant agrees with them and the code doesn't, report the code as a bug candidate.
+
+Each card gives the mutant's id, line and hash, its bug, the change, and the tests that run its code, with their lines:
 
 ```
-dotnet run --file <skill>/scripts/mutants.cs -- <json>
+  SURVIVED Overlaps.operand2 at line 41, hash 5c0e19a7: Overlaps: `other.Start < End && Start < other.End` without `Start < other.End`
+    - public bool Overlaps(DateRange other) => other.Start < End && Start < other.End;
+    + public bool Overlaps(DateRange other) => other.Start < End;
+    covering tests (2): in tests/MyLib.Tests/DateRangeTests.cs: Overlaps_SameRange:58, Overlaps_Adjacent:66
 ```
 
-It prints how long the mutants should take, a line as each one finishes, and then every result. Run it in the foreground, with a timeout of at least 3 s a mutant (step 0) plus the build, where your agent allows one, so the results come back in one call. Otherwise, or when there's reading left to do, such as the callers of the members swept, run it in the background with its output sent to `<json>.log`, and wait to be told it has finished rather than reading the log while it runs, since every look costs a turn. Don't edit the library or its tests until it finishes: the results would be for code that has since changed, and in one trial that cost a second sweep.
+This mutant stands for a range that overlaps each range that ends before it starts. Neither test calls `Overlaps` on the later of two ranges, so neither can see it.
 
-## 3. Act on the survivors
+Read those tests' lines, not whole files. Say what bug the mutant stands for and why the tests miss it. Name a test that runs its line, and what its check misses. An example is an equality check on a `DateTimeOffset`, which ignores the offset. It's a gap if the bug is plausible for an input that the code must support.
 
-For each survivor, read the code and say what bug it stands for and why the tests miss it: name a test that runs its line and what its check misses, such as an equality check on a `DateTimeOffset`, which ignores the offset. It's a gap if the bug is plausible for an input the code must support. Then check the callers, which set its rank, not whether it counts: of the 37 bug candidates in the trials, 33 had at most a 5% chance of being hit by today's callers, and 20 of those were at least 80% likely to be real. Then do one of these:
-- give it a test, as below;
-- call it equivalent (it behaves the same for every input, e.g. `<` to `<=` in a clamp, where both branches give the same value at equality) and say why, with no test. A dropped defensive copy is equivalent only if neither the input nor the result can change afterwards; or
-- leave it and say why, such as a tie-break in a private helper whose only caller can't produce a tie. First ask whether the caller is wrong: in one run, an exact-match branch no caller could reach turned out to be a bug in the callers' lookup key.
+Then check the callers, which set its rank, not whether it counts. Of the 37 bug candidates in the trials, today's callers had at most a 5% chance to hit 33. Yet 20 of those 33 were at least 80% likely to be real. Then do one of these:
+- give it a test (step 5);
+- call it equivalent, and say why: it behaves the same for every input, such as `<` to `<=` in a clamp, where both branches give the same value at equality;
+- offer to delete or simplify the code, when a group of survivors shows that a member, a branch or a field changes nothing that a caller can see. Say which callers you checked;
+- leave it and say why, such as a tie-break in a private helper whose only caller can't produce a tie. First ask whether the caller is wrong: in one run, an exact-match branch that no caller could reach was a bug in the callers' lookup key.
 
-Survivors cluster around bugs: six on one path sat on two real bugs. So read a cluster of survivors as a bug candidate, and hunt it with those noted while reading, as closing-test-gaps describes, before writing tests.
+Put each verdict in the spec, with the id and the hash from the card, as spec.md shows. A hand-written mutant takes its hash and verdict in its own entry. For one verdict on a large group, such as each row of a table, spec.md gives a script. A group that one test would kill needs no entries: name the group and its test in the sweep file. "equivalent" and "not worth a test" keep the mutant out of later runs until its member changes.
 
-Group the survivors that need a test by what would expose them: usually an input the tests lack, sometimes a check they make too loosely. One test that covers it usually kills the whole group. In one run, three survivors hid behind the only test date, 2023-01-01, which reads the same with day and month swapped, tests that only used a winter date, when their time zone matched UTC, and a check of a fraction to within a microsecond. A round trip over random dates and a property comparing exact ticks killed all three. A test of time zone handling should set its zone rather than use the machine's, since a mutant using local time is only killed where the zone is off UTC on the dates tested, which a UTC build server never is.
+Survivors cluster around bugs, and around code that adds nothing. Six on one path sat on two real bugs, and 15 on two members showed that the members added nothing. So read a cluster of survivors as a bug candidate, or as code to delete. Hunt the bug candidates with those noted while you read, as closing-test-gaps describes, before you write tests.
 
-If the request was only to measure, stop here and report the groups with the test each needs. Otherwise write one test per group, preferring a CsCheck property written as writing-cscheck-tests says, and rerun the group's mutants with `--only` to show it kills them. Take its expected values from the docs, an oracle or a hand calculation, not from what the code returns now: a survivor shows the tests can't tell two versions apart, not which is right, and where only the code can say, the survivor is a bug candidate. Where the input is one known value, such as an expression from a production config, an example test is simpler.
+A survivor can show a rule that other code must also apply. When its test would pin a rule, check that the member's other paths and its siblings apply it. Also read the code at the other end of the data, such as the writer of what the member reads. In one planted case, two survivors on the path with no checkpoint showed that a count starts again at each full snapshot. The path with a checkpoint broke that rule, which was the bug. Only the sweep that read the writer found it.
 
-- Coverage doesn't move for a property in code that already runs, so the `--only` rerun is its measure: the group's survivors are the mutants only it should kill, and one that still survives a long run shows the test is hollow.
-- A mutant that only a CsCheck property kills can survive one run and die the next, since every run draws new inputs. Set `CsCheck_Iter` (such as 1000) in the environment of the run, which the tests inherit, to lengthen every check that doesn't pass its own `iter:` or `time:`. To settle one survivor, rerun it with `--only <id> --filter-only` and `CsCheck_Time` (such as 10), which overrides a check's `iter:` too. Without `--filter-only`, a mutant that survives again is rerun against the whole project, where every property takes that long.
-- To show what new tests add, such as for a pull request, run the mutants they killed from a copy of the spec that lists them in `exclude`: one that survives there, rerun against the whole project, is a gap no other test closes. The copy keeps the sweep's own results.
+Group the survivors that need a test by what would expose them: usually an input that the tests lack, sometimes a check that they make too loosely. One test that covers it usually kills the whole group. In one run, three survivors hid behind three gaps. The only test date was 2023-01-01, which reads the same with day and month swapped. The tests used only a winter date, when their time zone matched UTC. And a check of a fraction allowed a microsecond of error.
 
-## 4. Report
+A round trip over random dates and a property that compares exact ticks killed all three. A test of time zone code should set its zone, and not use the machine's. A mutant that uses local time dies only where the zone is off UTC on the dates tested, and a UTC build server never is.
 
-Report the few gaps that matter most, ranked, rather than every survivor, written once at the end, from sweep.md after a sweep:
-- the scope, the lines run and why the rest don't, and the mutants killed, survived, equivalent and timed out, and those that didn't compile;
-- for each gap: the member, its evidence (the lines not run, or the surviving mutants and the bug each stands for), the input or check that would expose it, and the test that now covers it, or the test it needs;
-- separately, the bug candidates found on the way, ranked by how likely each is to be real and to be live, before fixing any.
+A survivor of the rest tier has one line, not a card: its id, line, hash and bug, and its verdict. `<name>.candidates.json` beside the spec gives its find and replace. Judge it only where it changes the member's own logic, as mutants.md says.
+
+The results that don't settle their mutants come after the cards: a TIMEOUT, a CRASHED, or a kill only by tests that time themselves.
+- Each TIMEOUT already ran again with twice the time, and with at least 30 s. A run in a new worker that kept a core busy stopped sooner, after at least 5 s. It is usually a kill, where the mutant makes a loop endless or stops a signal that a test waits for. Its detail names the test that didn't finish. A test that failed before the stop already made the mutant a kill.
+- A CRASHED is usually a kill too, but the tests stopped before an assertion, so they may not check what this code does.
+- A kill by a test that times itself, such as a `Faster` test, can come from the load on the machine, so judge the mutant as a survivor.
+
+## 5. Tests and the next run
+
+If the request was only to measure, write no tests. Run the spec again for the hand-written mutants and the verdicts, and judge the new survivors as step 4 says. Then report the groups (step 6), with the test that each needs.
+
+Otherwise, write one test for each group, preferably a CsCheck property, written as writing-cscheck-tests says. Take its expected values from the docs, an oracle or a hand calculation, not from what the code returns now: where only the code can say, the survivor is a bug candidate. Where the input is one known value, such as an expression from a production config, an example test is simpler.
+
+Then run the same spec again. Each warm mutant runs again in milliseconds, and each survivor runs again in a new worker, which takes most of the time. A cold kill of the last run stays while its mutant and its file don't change, so only the other cold mutants run.
+- A survivor that the new test should kill, but that still survives, shows that the test is hollow. Give the mutant the test's name as its `expect`, to see which test kills it.
+- Coverage doesn't move for a property in code that already runs, so the next run is its measure.
+- A mutant that only a CsCheck property kills can survive one run and die the next, since every run draws new inputs. So the run gives each survivor one more run with 10 times CsCheck's iterations. spec.md shows how to settle one survivor with `CsCheck_Time`.
+- Now write the hand-written mutants of the members that had survivors, while the member and its new test are in context, and run the spec again.
+- To show what the new tests add, such as for a pull request, run a copy of the spec that lists the new tests in `exclude`. A mutant that they killed and that survives there is a gap that no other test closes.
+
+## 6. Report
+
+Report the few gaps that matter most, ranked, not every survivor. Write the report once at the end, from the sweep file:
+- the scope, the lines run, the branches partly taken and why the rest don't run, the mutants killed, survived, not compiled and kept out by a verdict, from the summary line, and the unsettled ones, from their list after the cards;
+- for each gap: the member, its evidence (the lines not run, or the mutants that survived and the bug that each stands for), the input or check that would expose it, and the test that now covers it, or the test that it needs;
+- the code to delete or simplify, with the callers that you checked;
+- separately, the bug candidates found on the way, ranked by how likely each is to be real and to be live, before you fix any.
