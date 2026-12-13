@@ -7,6 +7,7 @@ on:
     paths:
       - 'plugins/cscheck/skills/finding-test-gaps/scripts/**'
       - '.github/skills-check.ps1'
+      - '.github/skills-fixture/**'
       - '.github/workflows/skills.yml'
       - 'CsCheck/PCG.cs'
       - 'CsCheck/CsCheck.csproj'
@@ -19,6 +20,7 @@ on:
     paths:
       - 'plugins/cscheck/skills/finding-test-gaps/scripts/**'
       - '.github/skills-check.ps1'
+      - '.github/skills-fixture/**'
       - '.github/workflows/skills.yml'
       - 'CsCheck/PCG.cs'
       - 'CsCheck/CsCheck.csproj'

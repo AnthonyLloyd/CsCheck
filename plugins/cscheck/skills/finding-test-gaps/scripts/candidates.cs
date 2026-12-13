@@ -7,22 +7,27 @@
 #:property RunAnalyzers=false
 #:property LangVersion=latest
 
-// Lists the candidate mutants in C# files, of the kinds mutants.md ranks, and writes them where a mutants.cs spec names them by id:
+// Lists the candidate mutants in C# files, of the kinds mutants.md ranks, and writes them where a mutants.cs spec names them by id or
+// runs all of a member's. The first tier:
 // conditions and other bools forced, operands of &&, || and enum flags dropped, list, set and switch items dropped, statements that add
 // to the result skipped, calls swapped for their siblings, like arguments swapped, values the code was given not passed on, boundaries
-// moved, and null checks and fallbacks dropped. It finds the rest of Stryker.NET's mutations too, of operators, literals, jumps, bodies and
-// regex patterns, but lists them only with --rest, since they found nothing new in the trials. Given coverage, it counts the candidates on
-// lines no test runs, which can only survive, rather than listing them. Each is inside a member's body, or a [GeneratedRegex], with a find
-// that occurs once. It doesn't judge them: which are worth a test is the sweep's work.
+// moved, null checks and fallbacks dropped, and null-or-empty checks that let a null, empty or blank string through. The rest tier has
+// the usual mutations of operators, literals, jumps, bodies and regex patterns, which found little in the trials, and
+// the kinds that no trial has measured yet: other members of the same enum or object, other clocks, case-sensitive comparisons,
+// normalising calls and copies dropped, one more or one less on a length, a count or an index, named arguments dropped, and a name and
+// a call swapped. Given coverage, it counts the candidates on lines no test runs, which can only survive, rather than listing them. Each
+// is inside a member's body, or a [GeneratedRegex], with a find that occurs once. It doesn't judge them: which are worth a test is the
+// sweep's work.
 // The #:property lines stop a repo's Directory.Build.props from changing how this builds, when the skill is copied into a repo.
-// dotnet run --file candidates.cs -- <file.cs> [<file.cs> ...] --out <candidates.json> [--members <Type.member,member>] [--coverage <results folder or .cobertura.xml>] [--root <repo>] [--rest]
-// Each <file.cs> is relative to --root, the current folder by default; --out and --coverage are relative to the current folder.
+// dotnet run --file candidates.cs -- <file.cs> [<file.cs> ...] --out <candidates.json> [--members <Type.member,member>] [--coverage <results folder or .cobertura.xml>]
+// The paths are relative to the current folder, or full, and the JSON names each file as its path does.
 
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using Microsoft.CodeAnalysis;
@@ -30,14 +35,12 @@ using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Text;
 
-const string Usage = "usage: dotnet run --file candidates.cs -- <file.cs> [<file.cs> ...] --out <candidates.json> [--members <Type.member,member>] [--coverage <results folder or .cobertura.xml>] [--root <repo>] [--rest]\nEach <file.cs> is relative to --root, the current folder by default; --out and --coverage are relative to the current folder.";
+const string Usage = "usage: dotnet run --file candidates.cs -- <file.cs> [<file.cs> ...] --out <candidates.json> [--members <Type.member,member>] [--coverage <results folder or .cobertura.xml>]\nThe paths are relative to the current folder, or full, and the JSON names each file as its path does.";
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 var files = new List<string>();
 string? output = null;
 string[]? members = null;
 string? coverageFrom = null;
-var withRest = false;
-var root = Environment.CurrentDirectory;
 for (var i = 0; i < args.Length; i++)
 {
     if (args[i] is "-h" or "--help")
@@ -50,19 +53,22 @@ for (var i = 0; i < args.Length; i++)
         files.Add(args[i]);
         continue;
     }
-    if (args[i] == "--rest")
+    // The options of 0.1 that went, each with what takes its place.
+    if (args[i] is "--rest" or "--root")
     {
-        withRest = true;
-        continue;
+        Console.Error.WriteLine(args[i] == "--rest"
+            ? "error: there's no --rest: every candidate is in the list and the file, and the file gives \"tier\": \"rest\" to the rest tier's"
+            : "error: there's no --root: run from the folder that the files' paths are relative to");
+        Console.Error.WriteLine(Usage);
+        return 2;
     }
     var (option, value) = (args[i], ++i < args.Length ? args[i] : "");
     if (option == "--out" && value.Length > 0) output = Path.GetFullPath(value);
     else if (option == "--members" && value.Length > 0) members = value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-    else if (option == "--root" && value.Length > 0) root = Path.GetFullPath(value);
     else if (option == "--coverage" && value.Length > 0) coverageFrom = Path.GetFullPath(value);
     else
     {
-        Console.Error.WriteLine(option is "--out" or "--members" or "--root" or "--coverage" ? $"error: {option} takes a value" : $"error: there's no option {option}");
+        Console.Error.WriteLine(option is "--out" or "--members" or "--coverage" ? $"error: {option} takes a value" : $"error: there's no option {option}");
         Console.Error.WriteLine(Usage);
         return 2;
     }
@@ -81,9 +87,7 @@ if (coverageFrom is not null && coverage is null)
 
 // Each file once, in order of its path, so the ids don't depend on how the files were named or in what order.
 var paths = new SortedDictionary<string, string>(OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-foreach (var name in files) paths.TryAdd(Path.GetFullPath(Path.Combine(root, name)), name);
-var found = new List<Candidate>();
-var declared = new List<(string FullType, string Member)>();
+foreach (var name in files) paths.TryAdd(Path.GetFullPath(name), name);
 foreach (var (path, name) in paths)
 {
     if (!File.Exists(path))
@@ -91,24 +95,35 @@ foreach (var (path, name) in paths)
         Console.Error.WriteLine($"error: there's no {name}");
         return 1;
     }
+}
+var sources = paths.Select(p => (Path: p.Key, Name: p.Value, Source: Finder.Parse(p.Key))).ToArray();
+// What all the files declare, so a use in any file can take another member of an enum, or skip a member of another type.
+var declarations = Declarations.Of(Array.ConvertAll(sources, s => s.Source.Tree));
+var found = new List<Candidate>();
+var declared = new List<(string File, string Type, string FullType, string Member)>();
+foreach (var (path, name, source) in sources)
+{
     Dictionary<int, int>? hits = null;
     if (coverage is { } report)
     {
         if (!report.Lines.TryGetValue(path, out hits)) Console.WriteLine($"warning: {name} isn't in the coverage, so none of its candidates are marked as on lines no test runs");
         else if (File.GetLastWriteTimeUtc(path) > report.Written) Console.WriteLine($"warning: {name} changed after the coverage was written, so collect it again before trusting which lines run");
     }
-    var finder = new Finder(path, Path.GetRelativePath(root, path).Replace('\\', '/'), hits);
+    var file = (Path.IsPathFullyQualified(name) ? path : Path.GetRelativePath(Environment.CurrentDirectory, path)).Replace('\\', '/');
+    var finder = new Finder(file, source, hits, declarations);
     found.AddRange(finder.Find());
-    declared.AddRange(finder.Members);
+    declared.AddRange(finder.Members.Select(m => (file, m.Type, m.FullType, m.Member)));
     if (finder.ParseErrors > 0) Console.WriteLine($"warning: {name} has {finder.ParseErrors} parts this Roslyn can't parse, such as newer C#, so candidates near them may be wrong or missing");
 }
 foreach (var member in members ?? [])
     if (!found.Exists(c => Finder.Matches(member, c.FullType, c.Member)))
         Console.WriteLine(declared.Exists(d => Finder.Matches(member, d.FullType, d.Member)) ? $"{member} has no candidates." : $"warning: there's no member named {member} in the files");
 
-// A member's id is its name, or its type's and its name when two types in the files have it, with the type named as uncovered.cs names it.
-var owners = found.Select(c => (c.File, c.FullType, c.Member)).ToHashSet().CountBy(o => o.Member).ToDictionary();
-var types = found.Where(c => c.Type.Length > 0).Select(c => (c.FullType, c.Member)).ToHashSet().ToLookup(o => o.Member, o => o.FullType);
+// A member's id is its name, or its type's and its name when two types in the files declare it, with the type named as uncovered.cs
+// names it. The members declared count, not those with candidates, so a kind added or taken out doesn't change another kind's ids.
+var named = declared.Concat(found.Select(c => (c.File, c.Type, c.FullType, c.Member))).ToHashSet();
+var owners = named.CountBy(o => o.Member).ToDictionary();
+var types = named.Where(o => o.Type.Length > 0).Select(o => (o.FullType, o.Member)).ToHashSet().ToLookup(o => o.Member, o => o.FullType);
 var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 var mutants = new (Candidate Candidate, string Id, string Owner)[found.Count];
 for (var k = 0; k < found.Count; k++)
@@ -121,29 +136,28 @@ for (var k = 0; k < found.Count; k++)
 }
 
 // The file has every candidate, so ids don't change with --members and a spec's ids stay in it; --members only limits what's listed.
-var options = new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
-var lines = mutants.Select(m => "    " + JsonSerializer.Serialize(new { id = m.Id, bug = $"{m.Owner}: {m.Candidate.Description}", file = m.Candidate.File, find = m.Candidate.Find, replace = m.Candidate.Replace }, options));
+// Each candidate gives its type and member, so that a spec's members can run all of a member's candidates, and the rest tier's give
+// their tier, since their survivors don't change a member's band.
+var options = new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
+var lines = mutants.Select(m => "    " + JsonSerializer.Serialize(new { id = m.Id, bug = $"{m.Owner}: {m.Candidate.Description}", type = m.Candidate.FullType, member = m.Candidate.Member, tier = m.Candidate.Rest ? "rest" : null, file = m.Candidate.File, find = m.Candidate.Find, replace = m.Candidate.Replace }, options));
 Directory.CreateDirectory(Path.GetDirectoryName(output)!);
 File.WriteAllText(output, "{\n  \"mutants\": [\n" + string.Join(",\n", lines) + "\n  ]\n}\n");
 
 var listed = mutants.Where(m => members is null || Array.Exists(members, name => Finder.Matches(name, m.Candidate.FullType, m.Candidate.Member))).ToArray();
-// Each member's candidates, with how many are on lines no test runs, and how many of the rest of Stryker.NET's are on lines that run.
+// Each member's candidates, with how many are on lines no test runs, and how many of the rest tier are on lines that run.
 var groups = listed.GroupBy(m => (m.Candidate.File, m.Owner)).Select(g => (g.Key, Mutants: g, NotRun: g.Count(m => m.Candidate.NotRun), OfRest: g.Count(m => m.Candidate.Rest && !m.Candidate.NotRun))).ToArray();
 static string Place((string File, string Owner) key, IEnumerable<(Candidate Candidate, string Id, string Owner)> group, int files) =>
     $"{(files > 1 ? key.File + ", " : "")}lines {group.Min(m => m.Candidate.Line)}-{group.Max(m => m.Candidate.Line)}";
 // What's listed is what a sweep runs.
 var notRun = groups.Sum(g => g.NotRun);
-var hidden = withRest ? 0 : groups.Sum(g => g.OfRest);
-var shown = listed.Length - notRun - hidden;
-var omitted = notRun > 0 ? $"{notRun} on lines no test runs" : "";
-if (hidden > 0) omitted += $"{(omitted.Length > 0 ? " and " : "")}{hidden} of the rest of Stryker.NET's";
-Console.WriteLine($"Wrote {found.Count} candidates to {output}{(members is null ? "" : $", {listed.Length} of them in the members named")}. It lists {shown}{(omitted.Length > 0 ? $", leaving out {omitted}" : "")}.");
+var shown = listed.Length - notRun;
+Console.WriteLine($"Wrote {found.Count} candidates to {output}{(members is null ? "" : $", {listed.Length} of them in the members named")}. It lists {shown}{(notRun > 0 ? $", leaving out {notRun} on lines no test runs" : "")}.");
 if (coverage is { } seen) Console.WriteLine($"The lines no test runs are as the coverage written {seen.Written.ToLocalTime():yyyy-MM-dd HH:mm} saw them, so tests written since then don't count.");
 if (members is null && shown > 150)
 {
     Console.WriteLine("That's too many to show here, so these are the members with their counts. Name some with --members to list theirs.");
     foreach (var group in groups)
-        Console.WriteLine($"  {group.Key.Owner} ({Place(group.Key, group.Mutants, paths.Count)}): {group.Mutants.Count() - group.OfRest - group.NotRun}{(group.OfRest > 0 ? $", and {group.OfRest} of the rest of Stryker.NET's" : "")}{(group.NotRun > 0 ? $", and {group.NotRun} on lines no test runs" : "")}");
+        Console.WriteLine($"  {group.Key.Owner} ({Place(group.Key, group.Mutants, paths.Count)}): {group.Mutants.Count() - group.OfRest - group.NotRun}{(group.OfRest > 0 ? $", and {group.OfRest} of the rest tier" : "")}{(group.NotRun > 0 ? $", and {group.NotRun} on lines no test runs" : "")}");
     return 0;
 }
 var width = listed.Length > 0 ? listed.Max(m => m.Id.Length) : 0;
@@ -151,11 +165,8 @@ foreach (var group in groups)
 {
     Console.WriteLine($"{group.Key.Owner} ({Place(group.Key, group.Mutants, paths.Count)})");
     Section(group.Mutants.Where(m => !m.Candidate.Rest && !m.Candidate.NotRun), null);
-    if (withRest) Section(group.Mutants.Where(m => m.Candidate.Rest && !m.Candidate.NotRun), "The rest of Stryker.NET's, which found nothing new in the trials:");
-    var rest = withRest ? 0 : group.OfRest;
-    var leftOut = group.NotRun > 0 ? $"{group.NotRun} on lines no test runs, which can only survive" : "";
-    if (rest > 0) leftOut += $"{(leftOut.Length > 0 ? ", and " : "")}{rest} of the rest of Stryker.NET's, which --rest lists";
-    if (leftOut.Length > 0) Console.WriteLine($"  Left out: {leftOut}.");
+    Section(group.Mutants.Where(m => m.Candidate.Rest && !m.Candidate.NotRun), "The rest tier, of kinds that found little in the trials or that no trial has measured:");
+    if (group.NotRun > 0) Console.WriteLine($"  Left out: {group.NotRun} on lines no test runs, which can only survive.");
 }
 return 0;
 
@@ -215,7 +226,111 @@ partial class Program
 
 sealed record Candidate(string File, string Type, string FullType, string Member, string Kind, int Line, string Find, string Replace, string Description, bool Rest, bool NotRun);
 
-sealed partial class Finder(string path, string file, Dictionary<int, int>? hits)
+// A file's text with \n line ends, as mutants.cs matches it, its tree, and whether it's read byte for byte as Latin-1.
+sealed record Source(string Text, SyntaxTree Tree, bool Latin1);
+
+// An enum's members in order, and its member of value 0, if it has one.
+readonly record struct EnumMembers(string[] Names, string? Zero);
+
+// What the files declare that a use in any of them can rely on: the members of each enum, the type of each field and property, by name,
+// and the namespaces that they declare or use, with those that hold them. A name that two enums with other members share has no
+// members, and a name that members of two types share has the type "", since a use of it can't say which it is. So the framework's enum
+// of a shared name isn't taken either.
+sealed record Declarations(Dictionary<string, EnumMembers> Enums, Dictionary<string, string> Types, HashSet<string> Namespaces)
+{
+    public static Declarations Of(SyntaxTree[] trees)
+    {
+        var declarations = new Declarations(new(StringComparer.Ordinal), new(StringComparer.Ordinal), new(StringComparer.Ordinal));
+        foreach (var tree in trees)
+            foreach (var node in tree.GetRoot().DescendantNodes(n => n is CompilationUnitSyntax or BaseNamespaceDeclarationSyntax or TypeDeclarationSyntax))
+                switch (node)
+                {
+                    case EnumDeclarationSyntax declaration:
+                        var members = new string[declaration.Members.Count];
+                        string? zero = null;
+                        for (var k = 0; k < members.Length; k++)
+                        {
+                            var member = declaration.Members[k];
+                            members[k] = member.Identifier.ValueText;
+                            // The first member is 0 when it has no value.
+                            if (zero is null && (member.EqualsValue is null ? k == 0 : member.EqualsValue.Value is LiteralExpressionSyntax { Token.Value: 0 })) zero = members[k];
+                        }
+                        AddEnum(declarations.Enums, declaration.Identifier.ValueText, new(members, zero));
+                        break;
+                    case BaseNamespaceDeclarationSyntax n:
+                        declarations.AddNamespace(n.Name, whole: true);
+                        break;
+                    // A using static names a type, in a namespace.
+                    case UsingDirectiveSyntax { Alias: null, Name: { } name } u:
+                        declarations.AddNamespace(name, whole: u.StaticKeyword.IsKind(SyntaxKind.None));
+                        break;
+                    case FieldDeclarationSyntax field:
+                        foreach (var variable in field.Declaration.Variables) declarations.AddType(variable.Identifier.ValueText, field.Declaration.Type);
+                        break;
+                    case PropertyDeclarationSyntax property:
+                        declarations.AddType(property.Identifier.ValueText, property.Type);
+                        break;
+                    case RecordDeclarationSyntax { ParameterList: { } parameters }:
+                        foreach (var parameter in parameters.Parameters)
+                            if (parameter.Type is { } type) declarations.AddType(parameter.Identifier.ValueText, type);
+                        break;
+                }
+        return declarations;
+    }
+
+    public static void AddEnum(Dictionary<string, EnumMembers> enums, string name, EnumMembers members)
+    {
+        ref var known = ref CollectionsMarshal.GetValueRefOrAddDefault(enums, name, out var exists);
+        known = !exists || known.Names.AsSpan().SequenceEqual(members.Names) && known.Zero == members.Zero ? members : new([], null);
+    }
+
+    // A namespace, as Acme.Tools, and the namespaces that hold it, as Acme, or only those that hold it.
+    void AddNamespace(NameSyntax name, bool whole)
+    {
+        if (name is QualifiedNameSyntax q) AddNamespace(q.Left, whole: true);
+        if (whole && name is QualifiedNameSyntax or IdentifierNameSyntax) Namespaces.Add(name.ToString().Replace(" ", "", StringComparison.Ordinal));
+    }
+
+    // The type's text with no spaces, and with no nullable mark on a reference type, so string? and string are the same type, but int?
+    // and int aren't, since p.Size ?? 0 doesn't compile for an int Size.
+    void AddType(string name, TypeSyntax type)
+    {
+        var text = string.Concat(type.DescendantTokens().Where(t => !t.IsKind(SyntaxKind.QuestionToken) || t.Parent is NullableTypeSyntax { ElementType: var element } && IsValueType(element)).Select(t => t.ValueText));
+        ref var known = ref CollectionsMarshal.GetValueRefOrAddDefault(Types, name, out var exists);
+        known = !exists || known == text ? text : "";
+    }
+
+    // Whether the files declare a field or property of each name with types such that the other can't take the place of the first: the
+    // types differ, the first isn't object, and the other's isn't a number that converts to the first's without a cast.
+    public bool OfOtherTypes(string name, string other) =>
+        Types.GetValueOrDefault(name) is { Length: > 0 } type && Types.GetValueOrDefault(other) is { Length: > 0 } otherType && type != otherType
+        && type != "object" && !(_widens.TryGetValue(otherType, out var wider) && Array.IndexOf(wider, type) >= 0);
+
+    // A value type as far as its name shows: a keyword type other than string and object, or one of the framework's common structs.
+    static bool IsValueType(TypeSyntax type) => type switch
+    {
+        PredefinedTypeSyntax p => p.Keyword.Kind() is not (SyntaxKind.StringKeyword or SyntaxKind.ObjectKeyword),
+        IdentifierNameSyntax { Identifier.ValueText: "DateTime" or "DateTimeOffset" or "DateOnly" or "TimeOnly" or "TimeSpan" or "Guid" or "Int32" or "Int64" or "Double" or "Decimal" or "Boolean" } => true,
+        _ => false,
+    };
+
+    // The numeric types that each converts to without a cast.
+    static readonly Dictionary<string, string[]> _widens = new(StringComparer.Ordinal)
+    {
+        { "sbyte", ["short", "int", "long", "float", "double", "decimal"] },
+        { "byte", ["short", "ushort", "int", "uint", "long", "ulong", "float", "double", "decimal"] },
+        { "short", ["int", "long", "float", "double", "decimal"] },
+        { "ushort", ["int", "uint", "long", "ulong", "float", "double", "decimal"] },
+        { "int", ["long", "float", "double", "decimal"] },
+        { "uint", ["long", "ulong", "float", "double", "decimal"] },
+        { "long", ["float", "double", "decimal"] },
+        { "ulong", ["float", "double", "decimal"] },
+        { "char", ["ushort", "int", "uint", "long", "ulong", "float", "double", "decimal"] },
+        { "float", ["double"] },
+    };
+}
+
+sealed partial class Finder(string file, Source source, Dictionary<int, int>? hits, Declarations declarations)
 {
     // Code that #if leaves out of a build of current .NET isn't in the tree, so it gets no candidates.
     static readonly string[] _defines = ["TRACE", "RELEASE", "NET", "NETCOREAPP", "NETCOREAPP3_0_OR_GREATER", "NETCOREAPP3_1_OR_GREATER", "NET5_0_OR_GREATER", "NET6_0_OR_GREATER", "NET7_0_OR_GREATER", "NET8_0_OR_GREATER", "NET9_0_OR_GREATER", "NET10_0_OR_GREATER", "NET11_0_OR_GREATER"];
@@ -270,8 +385,8 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
         { "GetLocalNow", ["GetUtcNow"] },
     };
 
-    // The rest of Stryker.NET's LINQ and string swaps.
-    static readonly Dictionary<string, string[]> _strykerSiblings = new()
+    // The rest tier's LINQ and string swaps.
+    static readonly Dictionary<string, string[]> _restSiblings = new()
     {
         { "First", ["FirstOrDefault"] },
         { "Order", ["OrderDescending"] },
@@ -294,8 +409,13 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
         { "ToUpperInvariant", ["ToLowerInvariant"] },
     };
 
-    // The rest of Stryker.NET's kinds, which found nothing new in the trials, so they're listed apart.
-    static readonly HashSet<string> _restKinds = ["arithmetic", "bitwise", "assignment", "equality", "update", "unary", "negation", "logical", "checked", "string", "coalesce", "collection", "removal", "block", "regex"];
+    // The rest tier: the usual kinds that found little in the trials, and the kinds that no trial has measured yet, which give a member's
+    // band only when its first tier has no result.
+    static readonly HashSet<string> _restKinds = ["arithmetic", "bitwise", "assignment", "equality", "update", "unary", "negation", "logical", "checked", "string", "coalesce", "collection", "removal", "block", "regex",
+        "named", "callswap", "enum", "peer", "clock", "case", "normalise", "copy", "offbyone"];
+
+    // The most other members that one read becomes, the nearest first.
+    const int MostPeers = 3;
 
     // Properties and enum members, which are read, not called.
     static readonly Dictionary<string, string> _propertySiblings = new()
@@ -308,7 +428,7 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
         { "ToEven", "AwayFromZero" },
     };
 
-    // Stryker.NET's Math swaps. Log goes to Exp with one argument and to Pow with two.
+    // Math swaps. Log goes to Exp with one argument and to Pow with two.
     static readonly Dictionary<string, string[]> _mathSiblings = new()
     {
         { "Acos", ["Acosh", "Asin", "Atan"] },
@@ -348,30 +468,33 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
     readonly List<Candidate> _found = [];
     readonly HashSet<(int, int, string)> _seen = [];
     readonly Dictionary<TextSpan, bool> _quiet = [];
-    string _text = "";
-    TextLineCollection _lines = SourceText.From("").Lines;
-    bool _latin1;
+    readonly string _text = source.Text;
+    readonly SyntaxTree _tree = source.Tree;
+    // Roslyn's lines, which are the PDB's and so the coverage's, even in a file with a lone CR or a Unicode line break.
+    readonly TextLineCollection _lines = source.Tree.GetText().Lines;
+    readonly bool _latin1 = source.Latin1;
 
-    public int ParseErrors { get; private set; }
+    public int ParseErrors => _tree.GetDiagnostics().Count(d => d.Severity == DiagnosticSeverity.Error);
 
     // Every member uncovered.cs can name, so a member named with --members that has nothing to mutate isn't taken for a misspelling.
-    public List<(string FullType, string Member)> Members { get; } = [];
+    public List<(string Type, string FullType, string Member)> Members { get; } = [];
+
+    public static Source Parse(string path)
+    {
+        var (text, encoding) = ReadSource(path);
+        text = text.Replace("\r\n", "\n", StringComparison.Ordinal);
+        // FileBasedProgram takes a file-based app's #! and #: lines, which are errors without it.
+        var tree = CSharpSyntaxTree.ParseText(text, new CSharpParseOptions(LanguageVersion.Preview, DocumentationMode.None, SourceCodeKind.Regular, _defines).WithFeatures([new("FileBasedProgram", "true")]));
+        return new(text, tree, encoding.CodePage == Encoding.Latin1.CodePage);
+    }
 
     public List<Candidate> Find()
     {
-        var (text, encoding) = ReadSource(path);
-        _text = text.Replace("\r\n", "\n", StringComparison.Ordinal);
-        _latin1 = encoding.CodePage == Encoding.Latin1.CodePage;
-        // FileBasedProgram takes a file-based app's #! and #: lines, which are errors without it.
-        var tree = CSharpSyntaxTree.ParseText(_text, new CSharpParseOptions(LanguageVersion.Preview, DocumentationMode.None, SourceCodeKind.Regular, _defines).WithFeatures([new("FileBasedProgram", "true")]));
-        // Roslyn's lines, which are the PDB's and so the coverage's, even in a file with a lone CR or a Unicode line break.
-        _lines = tree.GetText().Lines;
-        ParseErrors = tree.GetDiagnostics().Count(d => d.Severity == DiagnosticSeverity.Error);
         // A class, record or struct has a constructor even when it declares none, where its initializers run.
-        foreach (var node in tree.GetRoot().DescendantNodes())
-            if (node is ClassDeclarationSyntax or RecordDeclarationSyntax or StructDeclarationSyntax) Members.Add((FullType(node), "ctor"));
-            else if (node is MemberDeclarationSyntax and not BaseTypeDeclarationSyntax and not BaseNamespaceDeclarationSyntax && Owner(node) is { Member.Length: > 0 } owner) Members.Add((owner.FullType, owner.Member));
-        foreach (var node in tree.GetRoot().DescendantNodes(SearchInside))
+        foreach (var node in _tree.GetRoot().DescendantNodes())
+            if (node is ClassDeclarationSyntax or RecordDeclarationSyntax or StructDeclarationSyntax) Members.Add((((TypeDeclarationSyntax)node).Identifier.ValueText, FullType(node), "ctor"));
+            else if (node is MemberDeclarationSyntax and not BaseTypeDeclarationSyntax and not BaseNamespaceDeclarationSyntax && Owner(node) is { Member.Length: > 0 } owner) Members.Add(owner);
+        foreach (var node in _tree.GetRoot().DescendantNodes(SearchInside))
         {
             if (node is AttributeListSyntax attributes)
             {
@@ -404,6 +527,16 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
                     SwapArguments(creation, arguments, "new");
                     PassedOn(creation, arguments);
                     if (IsRegex(creation) && arguments.Arguments is [{ Expression: LiteralExpressionSyntax pattern }, ..]) RegexPattern(creation, pattern);
+                    // A list or dictionary copied from another, or from a query, becomes the other, or the lazy query. A capacity or a comparer
+                    // isn't a copy, and the items of an initializer would go too.
+                    if (creation is ObjectCreationExpressionSyntax { Type: GenericNameSyntax { Identifier.ValueText: "List" or "Dictionary" }, Initializer: null }
+                        && arguments.Arguments is [{ NameColon: null, RefKindKeyword.RawKind: (int)SyntaxKind.None, Expression: var copied }] && (IsName(copied) || IsCall(copied))
+                        && !IsIndex(copied) && !copied.ToString().Contains("comparer", StringComparison.OrdinalIgnoreCase))
+                        Add(creation, "copy", creation.Span, Wrap(copied), $"`{Brief(creation)}` becomes `{Brief(copied)}`, so it doesn't copy");
+                    break;
+                case ElementAccessExpressionSyntax e when IndexOf(e) is { } index: Index(e, index); break;
+                case CastExpressionSyntax { Expression: InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax { Name.Identifier.ValueText: "Clone", Expression: var cloned }, ArgumentList.Arguments.Count: 0 } } cast:
+                    Add(cast, "copy", cast.Span, Wrap(cloned), $"`{Brief(cast)}` becomes `{Brief(cloned)}`, so it doesn't copy");
                     break;
                 case MemberAccessExpressionSyntax m: MemberAccess(m); break;
                 case ConditionalAccessExpressionSyntax c: Add(c, "null", c.OperatorToken.Span, "", $"`{Brief(c)}` without its null check"); break;
@@ -490,10 +623,6 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
                 && Convert.ToDouble(divisor.Token.Value, CultureInfo.InvariantCulture) is var whole && whole == Math.Floor(whole) && whole is >= 1 and < 1e9:
                 Add(b, "division", divisor.Span, ((long)whole).ToString(CultureInfo.InvariantCulture), $"`{Brief(b)}` divides by an integer, so an integer numerator loses its fraction");
                 break;
-            // A value left alone in parentheses is wrapped again, since (x)! and (x)() read as casts.
-            case SyntaxKind.CoalesceExpression when b.Parent is ParenthesizedExpressionSyntax:
-                Add(b, "null", b.Span, $"({b.Left})", $"`{Brief(b)}` without its `??` fallback");
-                break;
             case SyntaxKind.CoalesceExpression:
                 Add(b, "null", TextSpan.FromBounds(b.Left.Span.End, b.Span.End), "", $"`{Brief(b)}` without its `??` fallback");
                 break;
@@ -512,9 +641,9 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
         Add(comparison, "boundary", operatorToken.Span, moved, $"`{Brief(comparison)}` uses `{moved}`, which differs only where the two sides are equal");
     }
 
-    // Stryker.NET's swaps of an operator. A comparison that's a whole condition or an operand of && or || isn't swapped, since forcing the
-    // condition or dropping the operand already shows what the swap would. & and | bind differently, as do ^ and ==, so those keep their
-    // operands grouped.
+    // Swaps of an operator. A comparison that's a whole condition or an operand of && or || isn't swapped, since forcing the condition or
+    // dropping the operand already shows what the swap would. & and | bind differently, as do ^ and ==, so those keep their operands
+    // grouped.
     void Operator(BinaryExpressionSyntax b)
     {
         var whole = Forced(b);
@@ -541,8 +670,7 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
                 break;
             // A fallback of throw, [], default or null can't stand alone, and one that can't be null can't go first.
             case SyntaxKind.CoalesceExpression when b.Right is not (ThrowExpressionSyntax or CollectionExpressionSyntax or LiteralExpressionSyntax { RawKind: (int)SyntaxKind.DefaultLiteralExpression or (int)SyntaxKind.NullLiteralExpression }):
-                // Left alone in parentheses, the fallback is wrapped again, since (f)() and (x)! read as casts.
-                var fallback = b.Parent is ParenthesizedExpressionSyntax ? $"({b.Right})" : b.Right.ToString();
+                var fallback = b.Right.ToString();
                 if (Origin(b.Left) is { } given && Given(given) is not null) Add(b, "argument", b.Span, fallback, $"`{Brief(b)}` is always its fallback, so the `{given}` it was given is ignored");
                 else Add(b, "coalesce", b.Span, fallback, $"`{Brief(b)}` is always its fallback");
                 if (!IsValue(b.Right)) Add(b, "coalesce", b.Span, $"{Wrap(b.Right)} ?? {Wrap(b.Left)}", $"`{Brief(b)}` tries its fallback first");
@@ -553,8 +681,8 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
         void Group(string kind, string other, string note) => Add(b, kind, b.Span, $"({Wrap(b.Left)} {other} {Wrap(b.Right)})", $"`{Brief(b)}` uses `{other}`{note}");
     }
 
-    // && for || and back in a chain of three or more, as Stryker.NET swaps them, grouped as the chain was: in a chain of two, dropping each
-    // operand already shows what a swap would. A chain that declares or assigns a variable is left alone, since the swap would leave it
+    // && for || and back in a chain of three or more, grouped as the chain was: in a chain of two, dropping each operand already shows
+    // what a swap would. A chain that declares or assigns a variable is left alone, since the swap would leave it
     // unassigned.
     void Flip(SyntaxNode chain)
     {
@@ -601,8 +729,8 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
         // The values in an element such as { key, value } are the arguments of one Add, so dropping one of them doesn't compile.
         if (i.IsKind(SyntaxKind.ComplexElementInitializerExpression)) return;
         var assigns = i.IsKind(SyntaxKind.ObjectInitializerExpression) || i.IsKind(SyntaxKind.WithInitializerExpression);
-        // One item, which isn't dropped below, and a long list, whose items are only sampled, are emptied, as Stryker.NET does. An
-        // implicitly typed array needs an item to have a type.
+        // One item, which isn't dropped below, and a long list, whose items are only sampled, are emptied. An implicitly typed array needs
+        // an item to have a type.
         if (!assigns && i.Expressions.Count is 1 or > 10 && i.Parent is not (ImplicitArrayCreationExpressionSyntax or ImplicitStackAllocArrayCreationExpressionSyntax))
             Add(i, "collection", i.Span, "{ }", $"`{Brief(i)}` is empty");
         if (!assigns && i.Expressions.Count < 2) return;
@@ -612,20 +740,22 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
         DropItems(i.Expressions, e => $"`{Brief(e)}`{from}", sampled: table);
     }
 
-    // An empty collection given an item, and one of one item, or of more than Picked samples, emptied, as Stryker.NET does.
+    // An empty collection given an item, and one of one item, or of more than Picked samples, emptied.
     void Collection(CollectionExpressionSyntax c)
     {
         // A dictionary's collection expression takes no single item.
         if (c.Elements.Count == 0 && !DeclaredType(c).Contains("Dictionary", StringComparison.Ordinal)) Add(c, "collection", c.Span, "[default]", "`[]` gets a default item");
         if (c.Elements.Count > 1) DropItems(c.Elements, e => $"`{Brief(e)}`");
         if (c.Elements.Count is 1 or > 10) Add(c, "collection", c.Span, "[]", $"`{Brief(c)}` is empty");
+        // [.. x] copies x, or runs a query now.
+        if (c.Elements is [SpreadElementSyntax { Expression: var spread }]) Add(c, "copy", c.Span, Wrap(spread), $"`{Brief(c)}` becomes `{Brief(spread)}`, so it doesn't copy");
     }
 
     // Each item dropped in turn, except one described as null, and in a sampled list of more than 10 only the ones Picked samples.
     void DropItems<T>(SeparatedSyntaxList<T> items, Func<T, string?> describe, bool sampled = true) where T : SyntaxNode
     {
         for (var k = 0; k < items.Count; k++)
-            if ((!sampled || Picked(k, items.Count)) && describe(items[k]) is { } item) Add(items[k], "item", Removal(items, k), "", $"drops {item}{(sampled ? OneOf(items.Count) : "")}");
+            if ((!sampled || Picked(k, items.Count)) && describe(items[k]) is { } item) Add(items[k], "item", Removal(items, k), Kept(items, k), $"drops {item}{(sampled ? OneOf(items.Count) : "")}");
     }
 
     // A long list or table is a test over every entry's job, so only its first, middle and last items are dropped.
@@ -672,7 +802,7 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
         if (!Unshared(i, called, receiver, count))
         {
             foreach (var sibling in _siblings.GetValueOrDefault(called) ?? []) Add(i, "sibling", name.Identifier.Span, sibling, $"`{called}` becomes `{sibling}`");
-            foreach (var sibling in _strykerSiblings.GetValueOrDefault(called) ?? []) Add(i, "sibling", name.Identifier.Span, sibling, $"`{called}` becomes `{sibling}`", rest: true);
+            foreach (var sibling in _restSiblings.GetValueOrDefault(called) ?? []) Add(i, "sibling", name.Identifier.Span, sibling, $"`{called}` becomes `{sibling}`", rest: true);
         }
         // Math's own are swapped only on Math and the floating-point types, since names such as Log and Sin mean other things elsewhere.
         if (receiver is "Math" or "MathF" or "System.Math" or "System.MathF" or "double" or "float" or "Double" or "Single")
@@ -691,6 +821,49 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
         if (receiver is "Regex" or "System.Text.RegularExpressions.Regex" && count > 1 && called is "IsMatch" or "Match" or "Matches" or "Replace" or "Split" or "Count" or "EnumerateMatches" or "EnumerateSplits"
             && i.ArgumentList.Arguments[1].Expression is LiteralExpressionSyntax pattern)
             RegexPattern(i, pattern);
+        Normalise(i, called, receiver, count);
+        if (called is "ToArray" or "ToList" && count == 0) Drop(i, "copy", $"`{Brief(i)}` drops `.{called}()`, so it doesn't copy the items, or run the query, now");
+        if (called is "Count" or "LongCount" && i.Expression is MemberAccessExpressionSyntax && !bound) OffByOne(i);
+    }
+
+    // A normalising call dropped, so the value is used as it came. A static one that gives its first argument made absolute, clamped,
+    // a full path or one case, such as Math.Abs(x) or char.ToLower(c), becomes the argument, and text trimmed, normalised or put in one
+    // case, such as name.Trim(), becomes the text.
+    void Normalise(InvocationExpressionSyntax i, string called, string receiver, int count)
+    {
+        var arguments = i.ArgumentList.Arguments;
+        var ofArgument = called switch
+        {
+            "Abs" => count == 1,
+            "Clamp" => count == 3,
+            "GetFullPath" or "TrimEndingDirectorySeparator" => count == 1 && receiver is "Path" or "System.IO.Path",
+            "ToLower" or "ToUpper" or "ToLowerInvariant" or "ToUpperInvariant" => count == 1 && receiver is "char" or "Char",
+            // Vector2.Normalize(v), where text.Normalize(form) is the text's own.
+            "Normalize" => count == 1 && receiver is "Vector2" or "Vector3" or "Vector4" or "Quaternion" or "Plane" or "System.Numerics.Vector2" or "System.Numerics.Vector3" or "System.Numerics.Vector4" or "System.Numerics.Quaternion" or "System.Numerics.Plane",
+            _ => false,
+        };
+        if (ofArgument)
+        {
+            if (i.Expression is MemberAccessExpressionSyntax && arguments[0] is { NameColon: null, RefKindKeyword.RawKind: (int)SyntaxKind.None, Expression: var value })
+                Add(i, "normalise", i.Span, Wrap(value), $"`{Brief(i)}` becomes `{Brief(value)}`");
+        }
+        else if (called is "Trim" or "TrimStart" or "TrimEnd" or "ToLower" or "ToUpper" or "ToLowerInvariant" or "ToUpperInvariant" or "Normalize" && receiver is not ("string" or "String" or "char" or "Char"))
+            Drop(i, "normalise", $"`{Brief(i)}` doesn't call `{called}`");
+    }
+
+    // The call dropped after its receiver: x.Trim() and x?.Trim() become x, and x?.Trim().Length becomes x?.Length. A ! after a bound
+    // call goes with it, as x?.Trim()!.Length becomes x?.Length. x?.Trim()?.Length and x?.Trim()(1) are left alone, since x??.Length and
+    // x?(1) aren't C#.
+    void Drop(InvocationExpressionSyntax i, string kind, string description)
+    {
+        if (i.Expression is MemberAccessExpressionSyntax access) Add(i, kind, TextSpan.FromBounds(access.Expression.Span.End, i.Span.End), "", description);
+        else if (i.Expression is MemberBindingExpressionSyntax)
+        {
+            ExpressionSyntax call = i;
+            while (call.Parent is PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.SuppressNullableWarningExpression } suppressed) call = suppressed;
+            if (call.Parent is ConditionalAccessExpressionSyntax { WhenNotNull: var whole, Expression: var target } && whole == call) Add(i, kind, TextSpan.FromBounds(target.Span.End, call.Span.End), "", description);
+            else if (call.Parent is not (ConditionalAccessExpressionSyntax or InvocationExpressionSyntax)) Add(i, kind, call.Span, "", description);
+        }
     }
 
     // Siblings without the call's overloads: Any, Round and Except have overloads their siblings lack, so they're swapped only with the
@@ -711,25 +884,42 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
         || i.Expression is MemberAccessExpressionSyntax { Expression: InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax { Name.Identifier.ValueText: var previous } } }
             && (previous.StartsWith("Append", StringComparison.Ordinal) || previous is "Insert" or "Clear" or "Replace");
 
-    // Stryker.NET's string mutations of calls: a null-or-empty check that lets null, an empty or a blank string through, and Substring
-    // or Trim made empty.
+    // String mutations of calls: a null-or-empty check that lets null, an empty or a blank string through, and Substring or Trim made
+    // empty. The checks are the kind "blank", in the first tier, since in a trial one showed a gap that no other mutant did.
     void Strings(InvocationExpressionSyntax i, string called, string receiver, int count, bool bound)
     {
-        if (receiver is "string" or "String" && count == 1 && i.ArgumentList.Arguments[0] is { NameColon: null, Expression: var value })
+        if (receiver is "string" or "String" or "System.String" or "global::System.String" && count == 1 && i.ArgumentList.Arguments[0] is { NameColon: null, Expression: var value })
         {
             if (called == "IsNullOrEmpty")
             {
-                Add(i, "string", i.Span, $"({Wrap(value)} is null)", $"`{Brief(i)}` lets an empty string through");
-                Add(i, "string", i.Span, $"({Wrap(value)} == \"\")", $"`{Brief(i)}` lets null through");
+                // string.Equals, not is null, also compiles in an expression tree and on a type that converts to a string, such as
+                // StringValues, and a cast to string? doesn't compile in C# 7.3, which netstandard2.0 and .NET Framework projects default to.
+                Add(i, "blank", i.Span, $"string.Equals({value}, null)", $"`{Brief(i)}` lets an empty string through");
+                if (!NeverNull(value)) Add(i, "blank", i.Span, $"({Wrap(value)} == \"\")", $"`{Brief(i)}` lets null through");
             }
             else if (called == "IsNullOrWhiteSpace" && i.Expression is MemberAccessExpressionSyntax check)
-                Add(i, "string", check.Name.Span, "IsNullOrEmpty", $"`{Brief(i)}` lets a blank string through");
+                Add(i, "blank", check.Name.Span, "IsNullOrEmpty", $"`{Brief(i)}` lets a blank string through");
         }
         else if (called is "Substring" or "Trim" && receiver.Length > 0 && !bound)
             Add(i, "string", i.Span, "\"\"", $"`{Brief(i)}` becomes `\"\"`");
     }
 
-    // Two arguments in a row that are both names, such as start and end, swapped. Arguments of different types won't compile.
+    // A string that is never null, so that a check that lets null through changes nothing: text, a +, or a string's own call that
+    // makes a new string.
+    static bool NeverNull(ExpressionSyntax value) => value is InterpolatedStringExpressionSyntax
+        or LiteralExpressionSyntax { RawKind: (int)SyntaxKind.StringLiteralExpression }
+        or BinaryExpressionSyntax { RawKind: (int)SyntaxKind.AddExpression }
+        or InvocationExpressionSyntax
+        {
+            Expression: MemberAccessExpressionSyntax
+            {
+                RawKind: (int)SyntaxKind.SimpleMemberAccessExpression,
+                Name.Identifier.ValueText: "Trim" or "TrimStart" or "TrimEnd" or "Substring" or "ToUpper" or "ToUpperInvariant" or "ToLower" or "ToLowerInvariant" or "Replace" or "PadLeft" or "PadRight"
+            }
+        };
+
+    // Two arguments in a row swapped: two names, such as start and end, or a name and a call, such as a key and a hash of it, in the rest
+    // tier. Arguments of different types won't compile.
     void SwapArguments(SyntaxNode call, BaseArgumentListSyntax list, string called)
     {
         // ReferenceEquals and a two-argument Equals don't depend on the order.
@@ -738,24 +928,47 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
         for (var k = 0; k + 1 < arguments.Count; k++)
         {
             var (a, b) = (arguments[k], arguments[k + 1]);
-            if (IsName(a.Expression) && IsName(b.Expression) && a.NameColon is null && b.NameColon is null && a.RefKindKeyword.IsKind(SyntaxKind.None) && b.RefKindKeyword.IsKind(SyntaxKind.None) && a.ToString() != b.ToString())
-                Add(call, "swap", TextSpan.FromBounds(a.SpanStart, b.Span.End), $"{b}, {a}", $"`{called}` gets `{Brief(a)}` and `{Brief(b)}` the other way round");
+            if (a.NameColon is not null || b.NameColon is not null || !a.RefKindKeyword.IsKind(SyntaxKind.None) || !b.RefKindKeyword.IsKind(SyntaxKind.None) || a.ToString() == b.ToString()) continue;
+            var kind = IsName(a.Expression) ? IsName(b.Expression) ? "swap" : IsCall(b.Expression) ? "callswap" : null : IsCall(a.Expression) && IsName(b.Expression) ? "callswap" : null;
+            if (kind is not null) Add(call, kind, TextSpan.FromBounds(a.SpanStart, b.Span.End), $"{b}, {a}", $"`{called}` gets `{Brief(a)}` and `{Brief(b)}` the other way round");
         }
     }
 
-    // A value not passed on. One passed by its own name, such as comparer: comparer, is left out, so the parameter's default is used;
-    // named arguments of other kinds are as often required parameters named to be read, which don't compile without them, and a true or
-    // false one is already flipped. One passed by position that the code was given, such as a serialiser it was built with, becomes default.
+    static bool IsCall(ExpressionSyntax e) => e is InvocationExpressionSyntax { Expression: not IdentifierNameSyntax { Identifier.ValueText: "nameof" } };
+
+    // A value not passed on. One passed by its own name, such as comparer: comparer, is left out, so the parameter's default is used. Named
+    // arguments of other kinds are as often required parameters named to be read, which don't compile without them, so they're left out in
+    // the rest tier, apart from a true or false one, which is already flipped, a null or default one, which is often the default, and one
+    // with a positional argument after it. One passed by position that the code was given, such as a serialiser it was built with, becomes
+    // default.
     void PassedOn(SyntaxNode call, BaseArgumentListSyntax list)
     {
         if (call is InvocationExpressionSyntax { Expression: IdentifierNameSyntax { Identifier.ValueText: "nameof" } }) return;
         for (var k = 0; k < list.Arguments.Count; k++)
         {
             var argument = list.Arguments[k];
-            if (argument is { NameColon.Name.Identifier.ValueText: var name, Expression: IdentifierNameSyntax { Identifier.ValueText: var passed } forwarded } && passed == name && !IsMessage(argument) && !Plumbing(name, Declared(forwarded).Type))
-                Add(argument, "argument", Removal(list.Arguments, k), "", $"`{Brief(call)}` doesn't pass on `{name}`, so it gets the default");
-            else if (argument is { NameColon: null, RefKindKeyword.RawKind: (int)SyntaxKind.None, Expression: IdentifierNameSyntax value } && !IsMessage(argument) && Given(value) is { } type)
-                Add(argument, "argument", argument.Span, $"default({type})", $"`{Brief(call)}` gets `default` for `{value}`, so the value it was given isn't passed on");
+            if (argument is { NameColon.Name.Identifier.ValueText: var name, Expression: IdentifierNameSyntax { Identifier.ValueText: var passed } forwarded } && passed == name)
+            {
+                if (Trailing(list.Arguments, k) && !IsMessage(argument) && !Plumbing(name, Declared(forwarded).Type)) Add(argument, "argument", Removal(list.Arguments, k), Kept(list.Arguments, k), $"`{Brief(call)}` doesn't pass on `{name}`, so it gets the default");
+            }
+            else if (argument is { NameColon.Name.Identifier.ValueText: var named, RefKindKeyword.RawKind: (int)SyntaxKind.None, Expression: var value })
+            {
+                if (Trailing(list.Arguments, k) && !IsMessage(argument) && !Plumbing(named, null) && !(value is IdentifierNameSyntax id && Plumbing(id.Identifier.ValueText, Declared(id).Type))
+                    && value is not (LiteralExpressionSyntax { RawKind: (int)SyntaxKind.TrueLiteralExpression or (int)SyntaxKind.FalseLiteralExpression or (int)SyntaxKind.NullLiteralExpression or (int)SyntaxKind.DefaultLiteralExpression } or DefaultExpressionSyntax))
+                    Add(argument, "named", Removal(list.Arguments, k), Kept(list.Arguments, k), $"`{Brief(call)}` leaves out `{named}:`, so it gets the default");
+            }
+            else if (argument is { NameColon: null, RefKindKeyword.RawKind: (int)SyntaxKind.None, Expression: IdentifierNameSyntax given } && !IsMessage(argument) && Given(given) is { } type)
+                Add(argument, "argument", argument.Span, $"default({type})", $"`{Brief(call)}` gets `default` for `{given}`, so the value it was given isn't passed on");
+        }
+
+        // Named arguments can come before positional ones, which would then take their places.
+        static bool Trailing(SeparatedSyntaxList<ArgumentSyntax> arguments, int k)
+        {
+            for (var j = k + 1; j < arguments.Count; j++)
+            {
+                if (arguments[j].NameColon is null) return false;
+            }
+            return true;
         }
     }
 
@@ -809,7 +1022,351 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
         if (property == "Date") Add(m, "date", m.Span, m.Expression.ToString(), $"drops `.Date` from `{Brief(m)}`");
         if (property == "Empty" && m.Expression is PredefinedTypeSyntax { Keyword.RawKind: (int)SyntaxKind.StringKeyword } or IdentifierNameSyntax { Identifier.ValueText: "String" } && !IsMessage(m))
             Add(m, "string", m.Span, "\"mutant\"", "`string.Empty` becomes `\"mutant\"`");
+        if (Assigned(m) || IsNameofArgument(m) || IsPatternPath(m)) return;
+        // A comparison that ignores case made case-sensitive. A lone RegexOptions.IgnoreCase becomes None, and one of several flags is
+        // already dropped as an operand. A member that the same switch or pattern already has is left out, as Taken leaves out a peer.
+        var sensitive = property switch
+        {
+            "OrdinalIgnoreCase" or "InvariantCultureIgnoreCase" or "CurrentCultureIgnoreCase" => property[..^"IgnoreCase".Length],
+            "IgnoreCase" when LastName(m.Expression) is "RegexOptions" or "CompareOptions" && Bracketed(m).Parent is not BinaryExpressionSyntax { RawKind: (int)SyntaxKind.BitwiseOrExpression } => "None",
+            _ => null,
+        };
+        if (sensitive is not null && !Taken(m, m.Expression.ToString(), null).Contains(sensitive)) Add(m, "case", m.Name.Identifier.Span, sensitive, $"`{Brief(m)}` is case-sensitive");
+        // Another clock: DateTime's Now and UtcNow become Today, and Today becomes Now and UtcNow. Now and UtcNow swap in the first tier.
+        if (LastName(m.Expression) == "DateTime")
+            foreach (var clock in property switch { "Now" or "UtcNow" => ["Today"], "Today" => ["Now", "UtcNow"], _ => (string[])[] })
+                Add(m, "clock", m.Name.Identifier.Span, clock, $"`{Brief(m)}` becomes `{Brief(m.Expression)}.{clock}`");
+        if (property is "Length" or "Count" or "LongLength" && m.ToString() is not ['.' or '[', ..]) OffByOne(m);
+        Peers(m, property);
     }
+
+    // One more and one less on a length or a count, though not in an index, which Index moves, nor where a boundary moved gives the same
+    // mutant, as x.Length + 1 in i < x.Length does i <= x.Length, nor where the comparison becomes constant, since a count is never less
+    // than 0. The side that a comparison takes can add or take away a whole number, as x.Length - 1 in i < x.Length - 1 does.
+    void OffByOne(ExpressionSyntax count)
+    {
+        if (Assigned(count) || IsNameofArgument(count) || InIndex(count)) return;
+        ExpressionSyntax side = count.Parent is BinaryExpressionSyntax { RawKind: (int)SyntaxKind.AddExpression or (int)SyntaxKind.SubtractExpression, Right: LiteralExpressionSyntax { Token.Value: int } } sum && sum.Left == count ? sum : count;
+        var (plus, minus) = (true, true);
+        switch (side.Parent)
+        {
+            // On the right of < and >=, + 1 is the boundary moved, and on the right of <= and >, - 1 is; on the left, the other way round.
+            // The one left is + 1 for a count on the left of < or >=, which is constant against 0 or 1, as xs.Count + 1 >= 1 is.
+            case BinaryExpressionSyntax b when b.Kind() is SyntaxKind.LessThanExpression or SyntaxKind.LessThanOrEqualExpression or SyntaxKind.GreaterThanExpression or SyntaxKind.GreaterThanOrEqualExpression:
+                plus = (b.Right == side) != (b.OperatorToken.Text is "<" or ">=");
+                minus = !plus;
+                plus &= !(side == count && IsZeroOrOne(b.Right == side ? b.Left : b.Right));
+                break;
+            case IsPatternExpressionSyntax { Pattern: RelationalPatternSyntax r }:
+                plus = r.OperatorToken.Text is "<" or ">=";
+                minus = !plus;
+                plus &= !(side == count && IsZeroOrOne(r.Expression));
+                break;
+            // + 1 on a count compared with 0 makes the comparison constant.
+            case BinaryExpressionSyntax b when side == count && b.Kind() is SyntaxKind.EqualsExpression or SyntaxKind.NotEqualsExpression && (b.Left == count ? b.Right : b.Left) is LiteralExpressionSyntax { Token.Value: 0 }:
+            case IsPatternExpressionSyntax { Pattern: ConstantPatternSyntax { Expression: LiteralExpressionSyntax { Token.Value: 0 } } or UnaryPatternSyntax { Pattern: ConstantPatternSyntax { Expression: LiteralExpressionSyntax { Token.Value: 0 } } } } when side == count:
+                plus = false;
+                break;
+        }
+        if (plus) Add(count, "offbyone", count.Span, $"({count} + 1)", $"`{Brief(count)}` is one more");
+        if (minus) Add(count, "offbyone", count.Span, $"({count} - 1)", $"`{Brief(count)}` is one less");
+
+        static bool IsZeroOrOne(ExpressionSyntax e) => e is LiteralExpressionSyntax { Token.Value: 0 or 1 };
+    }
+
+    // An index one more and one less: a[i] becomes a[i + 1] and a[i - 1], and a[2] becomes a[3] and a[1].
+    void Index(ElementAccessExpressionSyntax e, ExpressionSyntax index)
+    {
+        string[] moved = index is LiteralExpressionSyntax { Token.Value: int value }
+            ? value > 0 ? [(value + 1).ToString(CultureInfo.InvariantCulture), (value - 1).ToString(CultureInfo.InvariantCulture)] : [(value + 1).ToString(CultureInfo.InvariantCulture)]
+            : [$"{Wrap(index)} + 1", $"{Wrap(index)} - 1"];
+        foreach (var other in moved) Add(e, "offbyone", index.Span, other, $"`{Brief(e)}` uses index `{other}`");
+    }
+
+    // The index of an element access with one, which is an int as far as the syntax shows.
+    static ExpressionSyntax? IndexOf(ElementAccessExpressionSyntax e) =>
+        e.ArgumentList.Arguments is [{ NameColon: null, RefKindKeyword.RawKind: (int)SyntaxKind.None, Expression: var index }] && IsIndex(index) ? index : null;
+
+    static bool InIndex(SyntaxNode node) =>
+        node.Ancestors().TakeWhile(a => a is not StatementSyntax).Any(a => a is ElementAccessExpressionSyntax e && e.ArgumentList.Span.Contains(node.Span) && IndexOf(e) is not null);
+
+    // An int as far as the syntax shows: a whole number, arithmetic on one, a length or a count, a position that a call gives, a cast to
+    // an integer type, or a name declared as one, such as a for loop's variable.
+    static bool IsIndex(ExpressionSyntax e) => e switch
+    {
+        LiteralExpressionSyntax { Token.Value: int } => true,
+        ParenthesizedExpressionSyntax p => IsIndex(p.Expression),
+        // + joins text too, so both sides must show it.
+        BinaryExpressionSyntax { RawKind: (int)SyntaxKind.AddExpression } b => IsIndex(b.Left) && IsIndex(b.Right),
+        BinaryExpressionSyntax b when b.Kind() is SyntaxKind.SubtractExpression or SyntaxKind.MultiplyExpression or SyntaxKind.DivideExpression or SyntaxKind.ModuloExpression
+            or SyntaxKind.LeftShiftExpression or SyntaxKind.RightShiftExpression or SyntaxKind.BitwiseAndExpression => IsIndex(b.Left) || IsIndex(b.Right),
+        PrefixUnaryExpressionSyntax u when u.Kind() is SyntaxKind.PreIncrementExpression or SyntaxKind.PreDecrementExpression => IsIndex(u.Operand),
+        PostfixUnaryExpressionSyntax u when u.Kind() is SyntaxKind.PostIncrementExpression or SyntaxKind.PostDecrementExpression => IsIndex(u.Operand),
+        MemberAccessExpressionSyntax { Name.Identifier.ValueText: "Length" or "Count" } => true,
+        InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax { Name.Identifier.ValueText: "Count" or "IndexOf" or "LastIndexOf" or "IndexOfAny" or "LastIndexOfAny" or "FindIndex" or "FindLastIndex" } } => true,
+        CastExpressionSyntax { Type: var type } => IsIntegerType(type),
+        IdentifierNameSyntax name => IsIntegerName(name),
+        _ => false,
+    };
+
+    // A local, a for loop's variable, a parameter or a field declared as an integer, or a local declared with var and an integer value
+    // before the name.
+    static bool IsIntegerName(IdentifierNameSyntax name)
+    {
+        var text = name.Identifier.ValueText;
+        foreach (var ancestor in name.Ancestors())
+        {
+            // A lambda's or a local function's own parameter hides a name outside it, as key does in names.Select(key => d[key]).
+            var parameters = ancestor switch
+            {
+                SimpleLambdaExpressionSyntax l => SyntaxFactory.SingletonSeparatedList(l.Parameter),
+                ParenthesizedLambdaExpressionSyntax l => l.ParameterList.Parameters,
+                LocalFunctionStatementSyntax f => f.ParameterList.Parameters,
+                _ => default(SeparatedSyntaxList<ParameterSyntax>),
+            };
+            if (parameters.FirstOrDefault(p => p.Identifier.ValueText == text) is { } parameter) return IsIntegerType(parameter.Type);
+            var declaration = ancestor switch
+            {
+                BlockSyntax block => Local(block.Statements),
+                SwitchSectionSyntax section => Local(section.Statements),
+                ForStatementSyntax { Declaration: { } d } when d.Variables.Any(v => v.Identifier.ValueText == text) => d,
+                CompilationUnitSyntax unit => Local(unit.Members.OfType<GlobalStatementSyntax>().Select(g => g.Statement)),
+                _ => null,
+            };
+            if (declaration is not null)
+                return IsIntegerType(declaration.Type)
+                    || declaration.Type.IsVar && declaration.Variables.First(v => v.Identifier.ValueText == text).Initializer?.Value is { } value && value.SpanStart < name.SpanStart && IsIndex(value);
+            // A member's own locals are inside it, and its parameters and its type's fields are Declared's.
+            if (ancestor is MemberDeclarationSyntax and not GlobalStatementSyntax) break;
+        }
+        return IsIntegerType(Declared(name).Type);
+
+        VariableDeclarationSyntax? Local(IEnumerable<StatementSyntax> statements) => statements.OfType<LocalDeclarationStatementSyntax>().Select(s => s.Declaration)
+            .FirstOrDefault(d => d.SpanStart < name.SpanStart && d.Variables.Any(v => v.Identifier.ValueText == text));
+    }
+
+    static bool IsIntegerType(TypeSyntax? type) => type switch
+    {
+        PredefinedTypeSyntax p => p.Keyword.Kind() is SyntaxKind.IntKeyword or SyntaxKind.LongKeyword or SyntaxKind.ShortKeyword or SyntaxKind.ByteKeyword or SyntaxKind.SByteKeyword
+            or SyntaxKind.UIntKeyword or SyntaxKind.ULongKeyword or SyntaxKind.UShortKeyword,
+        IdentifierNameSyntax { Identifier.ValueText: "nint" or "nuint" or "Int32" or "Int64" } => true,
+        _ => false,
+    };
+
+    // A target that the code writes to: of an assignment, ++ or --, & or a ref or out argument.
+    static bool Assigned(ExpressionSyntax e) => e.Parent switch
+    {
+        AssignmentExpressionSyntax a => a.Left == e,
+        PrefixUnaryExpressionSyntax u => u.Kind() is SyntaxKind.PreIncrementExpression or SyntaxKind.PreDecrementExpression or SyntaxKind.AddressOfExpression,
+        PostfixUnaryExpressionSyntax u => u.Kind() is SyntaxKind.PostIncrementExpression or SyntaxKind.PostDecrementExpression,
+        ArgumentSyntax a => !a.RefKindKeyword.IsKind(SyntaxKind.None),
+        _ => false,
+    };
+
+    static bool IsNameofArgument(SyntaxNode node) =>
+        node.Ancestors().TakeWhile(a => a is not StatementSyntax).Any(a => a is InvocationExpressionSyntax { Expression: IdentifierNameSyntax { Identifier.ValueText: "nameof" } });
+
+    static string? LastName(ExpressionSyntax e) => e switch
+    {
+        IdentifierNameSyntax name => name.Identifier.ValueText,
+        MemberAccessExpressionSyntax { Name: IdentifierNameSyntax name } => name.Identifier.ValueText,
+        _ => null,
+    };
+
+    // The members read on each receiver in the file, by the receiver's text, with where each read is and the member that holds it.
+    Dictionary<string, List<(int Position, string Name, SyntaxNode? Holder)>>? _reads;
+
+    // Another member of the same enum, object or type, such as range.End for range.Start, at most MostPeers of them. For an enum, the
+    // members either side of it come first. Then come the other members read on the same receiver, nearest first: in the same member for
+    // a local, a parameter, a field or this, and in the whole file for a type. Last come the enum's members that the file doesn't read,
+    // such as the one that a switch leaves to its default. A member that the files declare with another type isn't one, and nor is a
+    // tuple's Item1 to Item9, since the elements of a tuple mostly have types of their own: in the trials, 1% of those mutants compiled.
+    void Peers(MemberAccessExpressionSyntax m, string property)
+    {
+        if (!IsRead(m) || IsTupleItem(property)) return;
+        var receiver = m.Expression.ToString();
+        EnumMembers? enumMembers = LastName(m.Expression) is { } type && (declarations.Enums.TryGetValue(type, out var declared) || _frameworkEnums.Value.TryGetValue(type, out declared))
+            && Array.IndexOf(declared.Names, property) >= 0 ? declared : null;
+        var values = enumMembers?.Names;
+        var taken = Taken(m, receiver, enumMembers?.Zero);
+        var span = m.Name.Identifier.Span;
+        var others = new List<string>(MostPeers);
+        void Take(string name)
+        {
+            if (others.Count < MostPeers && name != property && !taken.Contains(name) && !others.Contains(name) && !_seen.Contains((span.Start, span.End, Escaped(name)))
+                && (values is null ? !IsTupleItem(name) && !declarations.OfOtherTypes(property, name) : Array.IndexOf(values, name) >= 0)) others.Add(name);
+        }
+        var at = values is null ? -1 : Array.IndexOf(values, property);
+        if (values is not null)
+        {
+            if (at > 0) Take(values[at - 1]);
+            if (at + 1 < values.Length) Take(values[at + 1]);
+        }
+        var fileWide = m.Expression is PredefinedTypeSyntax || receiver is [>= 'A' and <= 'Z', ..];
+        var holder = Holder(m);
+        _reads ??= Reads(m.SyntaxTree.GetRoot());
+        // The reads are in the file's order, so the nearest come from a walk out both ways from m, the earlier first at the same distance.
+        var reads = _reads.GetValueOrDefault(receiver) ?? [];
+        var (left, right) = (0, reads.Count);
+        while (left < right)
+        {
+            var middle = (left + right) >>> 1;
+            if (reads[middle].Position < m.SpanStart) left = middle + 1;
+            else right = middle;
+        }
+        for (left--; others.Count < MostPeers && (left >= 0 || right < reads.Count);)
+        {
+            var read = reads[right == reads.Count || left >= 0 && m.SpanStart - reads[left].Position <= reads[right].Position - m.SpanStart ? left-- : right++];
+            if (fileWide || read.Holder == holder) Take(read.Name);
+        }
+        for (var d = 2; values is not null && d < values.Length; d++)
+        {
+            if (at >= d) Take(values[at - d]);
+            if (at + d < values.Length) Take(values[at + d]);
+        }
+        foreach (var other in others) Add(m, values is null ? "peer" : "enum", span, Escaped(other), $"`{Brief(m)}` becomes `{Brief(m.Expression)}.{Escaped(other)}`");
+    }
+
+    static bool IsTupleItem(string name) => name is ['I', 't', 'e', 'm', >= '1' and <= '9'];
+
+    // A name as code writes it: a keyword, such as the member @class, after an @.
+    static string Escaped(string name) => SyntaxFacts.GetKeywordKind(name) == SyntaxKind.None ? name : "@" + name;
+
+    Dictionary<string, List<(int Position, string Name, SyntaxNode? Holder)>> Reads(SyntaxNode root)
+    {
+        var reads = new Dictionary<string, List<(int Position, string Name, SyntaxNode? Holder)>>(StringComparer.Ordinal);
+        foreach (var m in root.DescendantNodes(SearchInside).OfType<MemberAccessExpressionSyntax>())
+        {
+            if (IsRead(m)) (CollectionsMarshal.GetValueRefOrAddDefault(reads, m.Expression.ToString(), out _) ??= []).Add((m.SpanStart, m.Name.Identifier.ValueText, Holder(m)));
+        }
+        return reads;
+    }
+
+    // A member read, not called, written to or named by nameof, on a name, this or a type keyword, outside System's and Microsoft's
+    // namespaces. A namespace that the files declare or use isn't a receiver either, since its members are types and namespaces.
+    bool IsRead(MemberAccessExpressionSyntax m) =>
+        m.Name is IdentifierNameSyntax && !(m.Parent is InvocationExpressionSyntax call && call.Expression == m) && IsReceiver(m.Expression) && !Assigned(m) && !IsNameofArgument(m) && !IsPatternPath(m)
+        && !(Dotted(m.Expression) is { } receiver && declarations.Namespaces.Contains(receiver));
+
+    // A member path of a property pattern, such as Items.Count in { Items.Count: > 0 }, which names members rather than reading a value.
+    static bool IsPatternPath(ExpressionSyntax e)
+    {
+        while (e.Parent is MemberAccessExpressionSyntax outer && outer.Expression == e) e = outer;
+        return e.Parent is ExpressionColonSyntax;
+    }
+
+    static bool IsReceiver(ExpressionSyntax e) => e switch
+    {
+        IdentifierNameSyntax { Identifier.ValueText: var name } => name is not ("System" or "Microsoft"),
+        ThisExpressionSyntax or PredefinedTypeSyntax => true,
+        MemberAccessExpressionSyntax { Name: IdentifierNameSyntax } inner => IsReceiver(inner.Expression),
+        _ => false,
+    };
+
+    // A name such as Acme.Tools, with no spaces, or null for an expression that isn't one.
+    static string? Dotted(ExpressionSyntax e) => e switch
+    {
+        IdentifierNameSyntax name => name.Identifier.ValueText,
+        MemberAccessExpressionSyntax { Name: IdentifierNameSyntax name } m when Dotted(m.Expression) is { } left => $"{left}.{name.Identifier.ValueText}",
+        _ => null,
+    };
+
+    // The member that holds a node, whose reads a local's or this's are, or null in top-level code.
+    static SyntaxNode? Holder(SyntaxNode node) =>
+        node.FirstAncestorOrSelf<MemberDeclarationSyntax>(a => a is not (BaseTypeDeclarationSyntax or BaseNamespaceDeclarationSyntax or GlobalStatementSyntax));
+
+    // The names that give the mutant that dropping an operand gives, a constant, or one that can't compile. They're those read on the same
+    // receiver: in the other comparisons with the same value of a chain of || and &&, as Kind.B is in x == Kind.A || x == Kind.B; in the
+    // other flags of a |; and in the other constants of the same pattern, or of the labels or arms of the same switch. The member of value
+    // 0 drops a flag of a | or a ^, makes a & 0, and makes HasFlag true.
+    static HashSet<string> Taken(MemberAccessExpressionSyntax m, string receiver, string? zero)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        var whole = Bracketed(m);
+        switch (whole.Parent)
+        {
+            case BinaryExpressionSyntax b when b.Kind() is SyntaxKind.EqualsExpression or SyntaxKind.NotEqualsExpression:
+                var value = (b.Left == whole ? b.Right : b.Left).ToString();
+                Collect(Chain(b, SyntaxKind.LogicalOrExpression, SyntaxKind.LogicalAndExpression),
+                    e => e.Parent is BinaryExpressionSyntax c && c.Kind() == b.Kind() && (c.Left == e ? c.Right : c.Left).ToString() == value);
+                break;
+            case BinaryExpressionSyntax { RawKind: (int)SyntaxKind.BitwiseOrExpression }:
+                Collect(Chain(whole, SyntaxKind.BitwiseOrExpression), e => e.Parent is BinaryExpressionSyntax { RawKind: (int)SyntaxKind.BitwiseOrExpression });
+                AddZero();
+                break;
+            case BinaryExpressionSyntax { RawKind: (int)SyntaxKind.BitwiseAndExpression or (int)SyntaxKind.ExclusiveOrExpression }:
+            case ArgumentSyntax { Parent.Parent: InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax { Name.Identifier.ValueText: "HasFlag" } } }:
+                AddZero();
+                break;
+            case ConstantPatternSyntax or CaseSwitchLabelSyntax:
+                foreach (var patterns in Constants(whole)) Collect(patterns, e => e.Parent is ConstantPatternSyntax or CaseSwitchLabelSyntax);
+                break;
+        }
+        return names;
+
+        void AddZero()
+        {
+            if (zero is not null) names.Add(zero);
+        }
+
+        void Collect(SyntaxNode? within, Func<ExpressionSyntax, bool> alike)
+        {
+            if (within is null) return;
+            foreach (var n in within.DescendantNodesAndSelf().OfType<MemberAccessExpressionSyntax>())
+                if (n != m && n.Expression.ToString() == receiver && alike(Bracketed(n))) names.Add(n.Name.Identifier.ValueText);
+        }
+    }
+
+    // An expression with the brackets and casts round it, as (int)Kind.A is for Kind.A.
+    static ExpressionSyntax Bracketed(ExpressionSyntax e)
+    {
+        while (e.Parent is ParenthesizedExpressionSyntax or CastExpressionSyntax) e = (ExpressionSyntax)e.Parent;
+        return e;
+    }
+
+    // The outermost of a node's parents of the given kinds, through brackets, or null when its parent isn't one.
+    static SyntaxNode? Chain(SyntaxNode node, params SyntaxKind[] kinds)
+    {
+        SyntaxNode? chain = null;
+        for (var at = node.Parent; at is ParenthesizedExpressionSyntax || at is not null && Array.IndexOf(kinds, at.Kind()) >= 0; at = at.Parent)
+            if (at is not ParenthesizedExpressionSyntax) chain = at;
+        return chain;
+    }
+
+    // The patterns that hold a constant: of each label of its switch statement, of each arm of its switch expression, or else its own,
+    // as the or pattern of x is Kind.A or Kind.B is. A when clause isn't one.
+    static IEnumerable<SyntaxNode?> Constants(ExpressionSyntax constant)
+    {
+        SyntaxNode top = constant.Parent!;
+        while (top.Parent is PatternSyntax) top = top.Parent;
+        return (top as SwitchLabelSyntax ?? top.Parent) switch
+        {
+            SwitchLabelSyntax { Parent.Parent: SwitchStatementSyntax s } => s.Sections.SelectMany(section => section.Labels).Select(l => l switch
+            {
+                CaseSwitchLabelSyntax c => c.Value,
+                CasePatternSwitchLabelSyntax p => p.Pattern,
+                _ => (SyntaxNode?)null,
+            }),
+            SwitchExpressionArmSyntax { Parent: SwitchExpressionSyntax e } => e.Arms.Select(a => (SyntaxNode?)a.Pattern),
+            _ => [top],
+        };
+    }
+
+    // The enums of the framework's assemblies that code names most, by short name, each with its members in the order of their values. An
+    // obsolete member isn't one, and a name that enums with other members share has none.
+    static readonly Lazy<Dictionary<string, EnumMembers>> _frameworkEnums = new(() =>
+    {
+        var enums = new Dictionary<string, EnumMembers>(StringComparer.Ordinal);
+        Type[] anchors = [typeof(object), typeof(Regex), typeof(Uri), typeof(JsonValueKind), typeof(System.Net.HttpStatusCode)];
+        foreach (var type in anchors.Select(t => t.Assembly).Distinct().SelectMany(a => a.GetExportedTypes()))
+        {
+            if (!type.IsEnum || type.IsDefined(typeof(ObsoleteAttribute), false)) continue;
+            var names = Array.FindAll(Enum.GetNames(type), name => type.GetField(name)?.IsDefined(typeof(ObsoleteAttribute), false) == false);
+            var zero = Array.Find(names, name => type.GetField(name)!.GetRawConstantValue() is 0 or 0L or 0u or 0ul or (short)0 or (ushort)0 or (byte)0 or (sbyte)0);
+            Declarations.AddEnum(enums, type.Name, new(names, zero));
+        }
+        return enums;
+    });
 
     void Unary(PrefixUnaryExpressionSyntax u)
     {
@@ -850,7 +1407,7 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
         _ => false,
     });
 
-    // Stryker.NET's compound assignment swaps. A += that joins text has no -=.
+    // Compound assignment swaps. A += that joins text has no -=.
     void Assignment(AssignmentExpressionSyntax a)
     {
         if (a.IsKind(SyntaxKind.CoalesceAssignmentExpression) && a.Parent is ExpressionStatementSyntax && Given(a.Left) is not null)
@@ -887,7 +1444,7 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
             Add(p, "equality", p.Pattern.Span, p.Pattern is BinaryPatternSyntax ? $"not ({p.Pattern})" : $"not {p.Pattern}", $"`{Brief(p)}` uses `is not`");
     }
 
-    // A string emptied, or an empty one given text, as Stryker.NET does, unless it's a message.
+    // A string emptied, or an empty one given text, unless it's a message.
     void StringLiteral(LiteralExpressionSyntax l)
     {
         if (IsMessage(l)) return;
@@ -973,9 +1530,8 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
         _ => null,
     })?.ToString() ?? "";
 
-    // break, continue, yield and goto skipped, as Stryker.NET's removals are. One that's the whole of an if with no else isn't, since
-    // forcing the condition false does the same, nor a switch section's break or goto case, or any jump that ends a section, which C#
-    // needs, nor an iterator's only yield.
+    // break, continue, yield and goto skipped. One that's the whole of an if with no else isn't, since forcing the condition false does
+    // the same, nor a switch section's break or goto case, or any jump that ends a section, which C# needs, nor an iterator's only yield.
     void Jump(StatementSyntax s)
     {
         if (s.Parent is IfStatementSyntax { Else: null } or BlockSyntax { Statements.Count: 1, Parent: IfStatementSyntax { Else: null } } || EndsSection(s)) return;
@@ -997,9 +1553,9 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
 
     static IEnumerable<YieldStatementSyntax> Yields(BlockSyntax body) => body.DescendantNodes(n => n is not (LocalFunctionStatementSyntax or AnonymousFunctionExpressionSyntax)).OfType<YieldStatementSyntax>();
 
-    // A member's body emptied, as Stryker.NET's block removal does, returning default or yielding nothing, and an => body that returns
-    // nothing skipped, as a statement is. One with an out parameter or a ref return can't be, one of a single statement that skipping it
-    // already empties needn't be, and Dispose and a body that only logs and the like are left out with the rest of the noise.
+    // A member's body emptied, returning default or yielding nothing, and an => body that returns nothing skipped, as a statement is.
+    // One with an out parameter or a ref return can't be, one of a single statement that skipping it already empties needn't be, and
+    // Dispose and a body that only logs and the like are left out with the rest of the noise.
     void Body(SyntaxNode body)
     {
         var member = Owner(body).Member;
@@ -1047,7 +1603,7 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
     static bool IsRegex(BaseObjectCreationExpressionSyntax creation) =>
         (creation is ObjectCreationExpressionSyntax { Type: var type } ? type.ToString() : DeclaredType(creation)) is "Regex" or "System.Text.RegularExpressions.Regex";
 
-    // Stryker.NET's regex mutations, in a pattern written as a regular, verbatim or one-line raw string. Each mutated pattern must still
+    // Regex mutations, in a pattern written as a regular, verbatim or one-line raw string. Each mutated pattern must still
     // parse, and its text goes back into the literal escaped as the literal needs.
     void RegexPattern(SyntaxNode owner, LiteralExpressionSyntax literal)
     {
@@ -1135,7 +1691,7 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
         }
     }
 
-    // Stryker.NET's regex mutators: anchors and quantifiers dropped, quantifiers made lazy, written as ranges or moved by one, classes
+    // The regex mutations: anchors and quantifiers dropped, quantifiers made lazy, written as ranges or moved by one, classes
     // negated, made to match anything, emptied of one item or their ranges moved by one, \d \w and \s negated, unescaped or made to match
     // anything, \p negated, lookarounds negated and groups made non-capturing.
     static void RegexEdits(string p, List<(int Start, int End, string Text, string What)> edits)
@@ -1206,7 +1762,7 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
         return k < p.Length && p[k] == '}' ? k + 1 : -1;
     }
 
-    // Stryker.NET's range edits of a quantifier: ? * and + written as ranges, and a range's bounds moved by one.
+    // Range edits of a quantifier: ? * and + written as ranges, and a range's bounds moved by one.
     static IEnumerable<string> Ranges(string q)
     {
         switch (q)
@@ -1391,6 +1947,7 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
     void Add(SyntaxNode node, string kind, TextSpan span, string replacement, string description, bool rest = false)
     {
         if (node is ExpressionSyntax or ArgumentSyntax or ExpressionStatementSyntax && !Quiet(node)) return;
+        (span, replacement) = Unbracketed(node, span, replacement);
         if (Text(span).SequenceEqual(replacement) || !_seen.Add((span.Start, span.End, replacement))) return;
         var edit = Unique(span.Start, span.End, replacement);
         // A file that isn't UTF-8 needs an ASCII find and replace, as mutants.cs reads it byte for byte.
@@ -1400,6 +1957,24 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
         var last = _lines.GetLinePosition(Math.Max(span.Start, span.End - 1)).Line + 1;
         _found.Add(new Candidate(file, type, fullType, member, kind, line, edit.Find, edit.Replace, description, rest || _restKinds.Contains(kind), hits is not null && NotRun(hits, line, last)));
     }
+
+    // An edit that leaves only a type's name in brackets, as (i)! or (f)(x) do, takes the brackets too. C# reads such brackets as a cast
+    // when a !, a ~, a (, a name, a literal or a keyword other than as and is comes next (C# spec 12.9.7). Roslyn adds with, and leaves out
+    // switch and the words of a query.
+    (TextSpan, string) Unbracketed(SyntaxNode node, TextSpan span, string replacement)
+    {
+        var at = node.FullSpan.Contains(span) ? node.FindNode(span, getInnermostNodeForTie: true) : node;
+        while (at is not null && !(at is ParenthesizedExpressionSyntax p && p.Expression.Span.Contains(span))) at = at.Parent;
+        if (at is not ParenthesizedExpressionSyntax brackets || !StartsCastOperand(brackets.CloseParenToken.GetNextToken().Kind())) return (span, replacement);
+        var inner = brackets.Expression.Span;
+        var edited = string.Concat(Text(TextSpan.FromBounds(inner.Start, span.Start)), replacement, Text(TextSpan.FromBounds(span.End, inner.End)));
+        return SyntaxFactory.ParseTypeName(edited).ContainsDiagnostics ? (span, replacement) : (brackets.Span, edited);
+    }
+
+    static bool StartsCastOperand(SyntaxKind next) =>
+        next is SyntaxKind.ExclamationToken or SyntaxKind.TildeToken or SyntaxKind.OpenParenToken or SyntaxKind.IdentifierToken or SyntaxKind.NumericLiteralToken
+            or SyntaxKind.StringLiteralToken or SyntaxKind.CharacterLiteralToken or SyntaxKind.WithKeyword
+        || SyntaxFacts.IsReservedKeyword(next) && next is not (SyntaxKind.AsKeyword or SyntaxKind.IsKeyword or SyntaxKind.SwitchKeyword);
 
     // The lines of the edit that the coverage has, none of them run. A line it doesn't have, such as a declaration or a brace, doesn't
     // count, so an edit only on those isn't marked.
@@ -1541,6 +2116,13 @@ sealed partial class Finder(string path, string file, Dictionary<int, int>? hits
         k < list.SeparatorCount ? TextSpan.FromBounds(list[k].SpanStart, list.GetSeparator(k).Span.End)
         : k > 0 ? TextSpan.FromBounds(list.GetSeparator(k - 1).SpanStart, list[k].Span.End)
         : list[k].Span;
+
+    // What a Removal keeps: the text between a last item and the comma before it, when that holds a directive, such as the #region of
+    // the item, so that the directives stay in pairs.
+    string Kept<T>(SeparatedSyntaxList<T> list, int k) where T : SyntaxNode =>
+        k == list.SeparatorCount && k > 0 && list[k].GetLeadingTrivia().Any(t => t.IsDirective)
+            ? Text(TextSpan.FromBounds(list.GetSeparator(k - 1).Span.End, list[k].SpanStart)).ToString()
+            : "";
 
     // A node's text is the file's under its span, as the tree is parsed from _text, so it needn't be built with ToString.
     ReadOnlySpan<char> Text(TextSpan span) => _text.AsSpan(span.Start, span.Length);

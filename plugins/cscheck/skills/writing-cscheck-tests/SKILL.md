@@ -131,8 +131,18 @@ genOrder.Equality(f => f
 One passing run isn't proof, since every run draws new inputs. Before trusting a new property:
 - Run it longer in Release, filtered to the test: `dotnet test -c Release -e CsCheck_Time=60 --filter <name>`, or `time: 60` while you try it; a `SampleFaults` test then takes (faults + 1) times as long. Or repeat the test. One property passed several runs before it found its bug. A seed only reproduces a failure; it adds no coverage.
 - Then remove the `time:` or `iter:` you added, as with `writeLine:`, so the test runs at the suite's default. If 100 iterations can miss a case, such as the one failing name among a few dozen, make each iteration check every name rather than raising `iter`.
-- Break the code on purpose, with one small change the property should catch, and check it fails within a long run. If it passes, the property is hollow. finding-test-gaps' `mutants.cs` does this without editing the repo; its `--only` rerun of a sweep's survivors is this check.
-- See what it reaches: collect coverage as finding-test-gaps' step 1 does, with only the new property running and `CsCheck_Time` set, into a folder of its own, and read what `uncovered.cs` shows not run or partly taken in the members the property calls. Each is a kind of input the generator never makes, or dead code: widen the generator for each, one at a time, and measure again. The whole suite's coverage can't show this, since an example test that runs a line hides that the property never does.
+- Break the code on purpose, with one small change the property should catch, and check that it fails. If it passes, the property is hollow.
+- Don't edit the source to break it. Write the change as a mutant in a spec in your scratch folder, and run finding-test-gaps' `mutants.cs` on it, as its spec.md shows under "A planted bug". It compiles the mutant from a copy, so the working tree and the build output stay clean, and it gives a survivor of a CsCheck property one more run with 10 times the iterations:
+
+  ```json
+  { "testProject": "D:/repo/tests/MyLib.Tests", "filter": "FullyQualifiedName~CalendarTests",
+    "rerunFilter": "FullyQualifiedName~CalendarTests",
+    "mutants": [ { "id": "holidays-count", "bug": "a holiday counts as a business day",
+                   "file": "src/MyLib/Calendar.cs", "find": " && !IsHoliday(d)", "replace": "" } ] }
+  ```
+
+  `dotnet run --file <finding-test-gaps>/scripts/mutants.cs -- <spec>`
+- See what it reaches: collect coverage as finding-test-gaps' coverage.md says, with only the new property running and `CsCheck_Time` set, into a folder of its own, and read what `uncovered.cs` shows not run or partly taken in the members the property calls. Each is a kind of input the generator never makes, or dead code: widen the generator for each, one at a time, and measure again. The whole suite's coverage can't show this, since an example test that runs a line hides that the property never does.
 - `Sample` runs on every logical CPU at once, so the check must be thread-safe: make what it changes inside it or in the generator, with `Gen.Const(() => new ...)`, or pass `threads: 1`.
 - `iter: 0` or `time: 0` passed as arguments runs nothing and passes: only the settings are validated, not the arguments.
 
@@ -141,7 +151,7 @@ Once a property is trusted, another kind of property on the same code, such as a
 ## Replacing example tests
 
 A trusted property can make the example tests of the same code redundant. To find which:
-- List the mutants of the members the examples test with finding-test-gaps' `candidates.cs`, give each one the property's name as its `expect`, and run them with its `mutants.cs`. A mutant that other tests kill and the property doesn't is reported as `by <tests>, not <property> as expected`. Rerun those with `--only`, run longer as finding-test-gaps' step 3 says, since a property can miss a mutant in one run and kill it in the next. The tests that still kill one the property misses check something it doesn't.
+- Run finding-test-gaps' code mutants of the members the examples test, with a spec whose `files` and `members` name them and whose `filter` and `rerunFilter` both name only the property. Its survivors, after one more run with 10 times the iterations, and its NO_COVERAGE mutants are the ones the property misses. Each of those that the examples kill, in a run with their own filter, shows something they check that the property doesn't.
 - Any other example is redundant if coverage doesn't drop without it and the property checks everything it asserts, which only reading shows in full.
 - Even then, keep a fixed bug's shrunk case; an example whose expected value comes from outside, such as the docs or another system's output, since the property's oracle can share the code's mistakes; and an example of an edge case the generator only reaches by chance, until it gives it on purpose.
 - Say which examples are redundant, and delete them only when asked.

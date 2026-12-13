@@ -9,8 +9,8 @@
 // Lists what no test ran in a cobertura coverage report.
 // Named files: their lines not run, branches partly taken, and their members in source order, with the uses of each name and the lines each didn't run,
 // and with --callers some of each member's uses outside tests and in them, with their arguments. --sweep <file> does that too, and starts
-// the sweep's table in a new file: a row per member, with the columns for its mutants from the list and by hand, its property and what
-// was skipped left to fill in.
+// the sweep's table in a new file: a row per member, with the columns for its band and its code mutants, which mutants.cs fills in, and
+// for its mutants by hand, its property and what was skipped, which the sweep fills in.
 // --since <ref>: the lines changed since the merge base with <ref> (uncommitted and untracked included) that no test ran, and the members they're in, in the named files if any.
 // Neither: the source files with the most lines not run, in the projects under test unless --all, then the projects with no test project of their own.
 // The #:property lines stop a repo's Directory.Build.props from changing how this builds, when the skill is copied into a repo.
@@ -143,6 +143,8 @@ var bclNames = new[] { typeof(Enumerable), typeof(object), typeof(string), typeo
 var matches = names.Select(name => (Name: name, Paths: FindSources(name))).ToArray();
 var (uses, noUses) = CountUses(matches.SelectMany(m => m.Paths).ToHashSet(pathComparer).ToArray());
 var table = new StringBuilder();
+// The sweep table gives each file's path relative to its own folder, with /, so that mutants.cs reads it back from any folder.
+var sweepFolder = sweepFile is null ? Environment.CurrentDirectory : Path.GetDirectoryName(Path.GetFullPath(sweepFile))!;
 // A file named twice, or by its name and a type's, is shown once.
 var printed = new HashSet<string>(pathComparer);
 foreach (var (name, paths) in matches)
@@ -163,7 +165,7 @@ foreach (var (name, paths) in matches)
         Console.WriteLine($"{Relative(match)}: {summary}{Stale(match)}");
         if (notRun.Length > 0) Console.WriteLine($"  not run: {Ranges(notRun)}");
         Console.WriteLine($"  branches partly taken: {(partly.Length > 0 ? string.Join("; ", partly) : "none")}");
-        table.Append($"## {Relative(match)}\n\n{summary}.\n\n");
+        table.Append($"## {Path.GetRelativePath(sweepFolder, match).Replace('\\', '/')}\n\n{summary}.\n\n");
         PrintMembers(match, source);
     }
 }
@@ -174,7 +176,7 @@ if (sweepFile is not null)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(sweepFile))!);
         File.WriteAllText(sweepFile, $"# Sweep\n\nThe uses are those uncovered.cs --callers lists, outside each member's own file.\n\n{table}## Missing cases\n\n## Bug candidates\n");
-        Console.WriteLine($"Started the sweep table in {sweepFile}: fill in each member's mutants from the list and by hand, its property or none, and what was skipped and why.");
+        Console.WriteLine($"Started the sweep table in {sweepFile}: mutants.cs fills in each member's band and code mutants, and the sweep its mutants by hand, its property or none, and what was skipped and why.");
     }
 }
 return 0;
@@ -195,7 +197,8 @@ void PrintMembers(string file, Source source)
         var note = name is null ? "no name to count, so find its uses by reading"
             : m.Key.EndsWith(".ctor", StringComparison.Ordinal) ? "counts every use of its type's name"
             : bclNames.Contains(name) ? "a BCL name too, so the count includes its uses" : "";
-        var notRunCell = notRun.Length == lines.Length ? "all" : notRun.Length > 0 ? Ranges(notRun) : "none";
+        var partly = Array.FindAll(lines, n => source.Lines.TryGetValue(n, out var l) && l.Hits > 0 && l.Covered < l.Branches);
+        var notRunCell = (notRun.Length == lines.Length ? "all" : notRun.Length > 0 ? Ranges(notRun) : "none") + (partly.Length > 0 ? $"; branches partly taken: {Ranges(partly)}" : "");
         return (Member: shortNames[m.Key], Name: name, First: lines[0], Uses: count, Lines: $"{lines[0]}-{lines[^1]}", NotRun: notRunCell, Notes: string.Join("; ", new[] { run, note }.Where(s => s.Length > 0)));
     }).OrderBy(r => r.First).ThenBy(r => r.Member, sorted).ToArray();
     if (rows.Length == 0) return;
@@ -203,7 +206,7 @@ void PrintMembers(string file, Source source)
     var lineWidth = rows.Max(r => r.Lines.Length);
     Console.WriteLine(uses is null ? $"  members in source order (uses not counted: {noUses}):"
         : $"  members in source order, with the uses of each name elsewhere in the repo outside tests{(uses.Sites is null ? "" : ", and under each up to 4 of its uses outside tests and in them, one per file")}:");
-    table.Append("| Member | Lines | Not run, and why | Uses outside tests | Uses in tests | Listed | By hand | Property | Skipped, and why |\n|---|---|---|---|---|---|---|---|---|\n");
+    table.Append("| Member | Lines | Not run, and why | Uses outside tests | Uses in tests | Band | Mutants | By hand | Property | Skipped, and why |\n|---|---|---|---|---|---|---|---|---|---|\n");
     foreach (var row in rows)
     {
         Console.WriteLine($"    {row.Member.PadRight(width)} {row.Uses,5}  lines {row.Lines.PadRight(lineWidth)}  {row.Notes}".TrimEnd());
@@ -211,22 +214,22 @@ void PrintMembers(string file, Source source)
             : row.Name is null ? ("by reading", "by reading")
             : uses.Sites is { } sites ? PrintCallers(file, row.Member, row.Name, sites[row.Name])
             : ("", "");
-        table.Append($"| `{row.Member}` | {row.Lines} | {row.NotRun} | {outside} | {inTests} | | | | |\n");
+        table.Append($"| `{row.Member}` | {row.Lines} | {row.NotRun} | {outside} | {inTests} | | | | | |\n");
     }
     table.Append('\n');
 }
 
 // Text can't tell which member a name means, so a use is a name after a dot, or a bare name assigned to, as in an object initializer, and a
-// constructor's is new and its type's name: other bare names are mostly declarations and types. When some uses are written after the type,
-// as in PCG.Parse, only those are listed, since the rest are mostly another type's member of the same name. Otherwise uses through a
-// variable named like the type, such as pcg for PCG, come first.
+// constructor's is new and its type's name, or a declaration of the type with a target-typed new: other bare names are mostly declarations
+// and types. When some uses are written after the type, as in PCG.Parse, only those are listed, since the rest are mostly another type's
+// member of the same name. Otherwise uses through a variable named like the type, such as pcg or _pcg for PCG, come first.
 (string Outside, string InTests) PrintCallers(string file, string member, string name, List<Site> found)
 {
     var dot = member.LastIndexOf('.');
     var type = Innermost(member[..dot]);
     var ctor = member[(dot + 1)..] == "ctor";
     var ownEntry = uses!.Entries.GetValueOrDefault(file);
-    var listed = found.Where(s => s.File != ownEntry && (ctor ? s.AfterNew : s.Qualifier is not null || s.Assigned)).ToArray();
+    var listed = found.Where(s => s.File != ownEntry && (ctor ? s.Constructs : s.Qualifier is not null || s.Assigned)).ToArray();
     var typed = !ctor && Array.Exists(listed, s => s.Qualifier == type);
     if (typed) listed = Array.FindAll(listed, s => s.Qualifier == type);
     else if (!ctor && bclNames.Contains(name))
@@ -244,7 +247,7 @@ void PrintMembers(string file, Source source)
             Console.WriteLine($"{label}: none");
             continue;
         }
-        var shown = side.OrderBy(s => s.Qualifier is { Length: >= 3 } q && (type.EndsWith(q, StringComparison.OrdinalIgnoreCase) || type.StartsWith(q, StringComparison.OrdinalIgnoreCase)) ? 0 : 1)
+        var shown = side.OrderBy(s => Unprefixed(s.Qualifier) is { Length: >= 3 } q && (type.EndsWith(q, StringComparison.OrdinalIgnoreCase) || type.StartsWith(q, StringComparison.OrdinalIgnoreCase)) ? 0 : 1)
             .DistinctBy(s => s.File).Take(4).OrderBy(s => s.File, StringComparer.Ordinal).ToArray();
         var fileCount = side.Select(s => s.File).ToHashSet().Count;
         Console.WriteLine($"{label}: {Plural(side.Length, "use")} in {Plural(fileCount, "file")}{(shown.Length < side.Length ? $", {shown.Length} shown" : "")}:");
@@ -267,7 +270,7 @@ void PrintMembers(string file, Source source)
     {
         foreach (var member in sources[file].MemberLines.Keys)
         {
-            if (CountedName(member) is { } name) total[name] = 0;
+            if (CountedName(member) is { } name) total.TryAdd(name, 0);
         }
     }
     // One git call lists the source files and the projects, which saves a second walk of the untracked files.
@@ -322,7 +325,8 @@ void PrintMembers(string file, Source source)
             var lineStart = text.LastIndexOf('\n', index) + 1;
             var lead = text.AsSpan(lineStart, index - lineStart);
             if (Unlisted(lead)) continue;
-            siteLookup[token].Add(new Site(relative, line, index - lineStart, Qualifier(lead), AfterNew(lead), Assigned(lead, text.AsSpan(index + length)), inTests));
+            var rest = text.AsSpan(index + length);
+            siteLookup[token].Add(new Site(relative, line, index - lineStart, Qualifier(lead), AfterNew(lead) || DeclaredWithNew(rest), Assigned(lead, rest), inTests));
         }
         // A test of these members written after the report would run lines it shows as not run.
         if (inTests && mentions && File.GetLastWriteTimeUtc(file) > written) newerTests++;
@@ -367,6 +371,26 @@ static bool AfterNew(ReadOnlySpan<char> lead)
     var trimmed = lead.TrimEnd();
     return trimmed.Length < lead.Length && trimmed.EndsWith("new", StringComparison.Ordinal) && (trimmed.Length == 3 || !IsWordChar(trimmed[^4]));
 }
+
+// After a type's name, a declaration of a field, local or property of the type with a target-typed new, as in "? calc = new(" or
+// " Calc { get; } = new(".
+static bool DeclaredWithNew(ReadOnlySpan<char> rest)
+{
+    if (rest.StartsWith('?')) rest = rest[1..];
+    var name = rest.TrimStart();
+    var length = WordLength(name);
+    if (name.Length == rest.Length || length == 0) return false;
+    rest = name[length..].TrimStart();
+    // An auto-property's accessors, which hold no brace or =.
+    if (rest.StartsWith('{') && rest[1..].IndexOfAny('}', '{', '=') is var close && close >= 0 && rest[close + 1] == '}') rest = rest[(close + 2)..].TrimStart();
+    if (!rest.StartsWith('=') || rest.Length < 2 || rest[1] is '=' or '>') return false;
+    rest = rest[1..].TrimStart();
+    return rest.StartsWith("new", StringComparison.Ordinal) && rest[3..].TrimStart().StartsWith('(');
+}
+
+// A variable's name without the prefix of a field, as _pcg, m_pcg and s_pcg have.
+static string? Unprefixed(string? name) =>
+    name is null ? null : name.StartsWith("m_", StringComparison.Ordinal) || name.StartsWith("s_", StringComparison.Ordinal) ? name[2..] : name.TrimStart('_');
 
 static bool IsWordChar(char c) => char.IsLetterOrDigit(c) || c == '_';
 
@@ -757,7 +781,8 @@ ProjectKind Kind(string project)
             : platform || Has(_helpers) || HelperName.IsMatch(name) ? ProjectKind.Helper
             : ProjectKind.Code;
     }
-    return kinds[project] = kind;
+    kinds.Add(project, kind);
+    return kind;
 }
 
 static ProjectKind KindByName(string name) => TestProjectName.IsMatch(name) ? ProjectKind.Test : HelperName.IsMatch(name) ? ProjectKind.Helper : ProjectKind.Code;
@@ -912,6 +937,6 @@ sealed record Source(string Assembly)
 
 sealed record Uses(Dictionary<string, int> Total, Dictionary<string, Dictionary<string, int>> Own, Dictionary<string, string> Entries, Dictionary<string, List<Site>>? Sites, string Root);
 
-readonly record struct Site(string File, int Line, int Column, string? Qualifier, bool AfterNew, bool Assigned, bool InTests);
+readonly record struct Site(string File, int Line, int Column, string? Qualifier, bool Constructs, bool Assigned, bool InTests);
 
 enum ProjectKind { Code, Test, Helper }
