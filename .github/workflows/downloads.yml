@@ -1,0 +1,43 @@
+name: Downloads
+
+on:
+  schedule:
+    # Every 3 hours (on the hour).
+    - cron: '0 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      backfill:
+        description: 'Also back-populate weekly history from NuGet Trends'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: downloads
+  cancel-in-progress: false
+
+env:
+  # Public gist that stores downloads.json (series) and badge.json (shields endpoint).
+  GIST_ID: f961478260a86abb9b4a10aad2f0e86f
+  PACKAGE_ID: CsCheck
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Back-populate history from NuGet Trends
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.backfill }}
+        shell: pwsh
+        env:
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+        run: ./.github/scripts/backfill-downloads.ps1
+
+      - name: Update downloads from nuget.org
+        shell: pwsh
+        env:
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+        run: ./.github/scripts/update-downloads.ps1

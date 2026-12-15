@@ -1,7 +1,7 @@
 # CsCheck
 [![CI](https://img.shields.io/github/actions/workflow/status/AnthonyLloyd/CsCheck/main.yml?branch=master&label=CI&color=green&logo=github)](https://github.com/AnthonyLloyd/CsCheck/actions/workflows/main.yml)
 [![NuGet](https://img.shields.io/nuget/v/CsCheck.svg?logo=nuget&label=NuGet)](https://www.nuget.org/packages/CsCheck/#readme-body-tab)
-[![Downloads](https://img.shields.io/nuget/dt/CsCheck?logo=nuget&label=Downloads&color=green&cachebust=1213)](https://www.nuget.org/packages/CsCheck/#versions-body-tab) 
+[![Downloads](https://img.shields.io/endpoint?url=https%3A%2F%2Fgist.githubusercontent.com%2FAnthonyLloyd%2Ff961478260a86abb9b4a10aad2f0e86f%2Fraw%2Fbadge.json&logo=nuget)](https://gist.githack.com/AnthonyLloyd/f961478260a86abb9b4a10aad2f0e86f/raw/index.html) 
 [![Skills](https://img.shields.io/badge/Skills-v1.0.0-purple.svg?logo=anthropic)](https://github.com/AnthonyLloyd/CsCheck/tree/master/plugins/cscheck/README.md)
 [![AOT](https://img.shields.io/badge/AOT-compatible-green.svg?logo=dotnet)](https://github.com/AnthonyLloyd/CsCheck)
 
