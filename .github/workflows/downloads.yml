@@ -5,11 +5,6 @@ on:
     # Every 3 hours (on the hour).
     - cron: '0 */3 * * *'
   workflow_dispatch:
-    inputs:
-      backfill:
-        description: 'Also back-populate weekly history from NuGet Trends'
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -28,13 +23,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-
-      - name: Back-populate history from NuGet Trends
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.backfill }}
-        shell: pwsh
-        env:
-          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
-        run: ./.github/scripts/backfill-downloads.ps1
 
       - name: Update downloads from nuget.org
         shell: pwsh

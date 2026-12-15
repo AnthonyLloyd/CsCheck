@@ -102,7 +102,7 @@ $downloadsOut = [ordered]@{
     package = if ($downloads.package) { $downloads.package } else { $packageId }
     label   = if ($downloads.label) { $downloads.label } else { 'Downloads' }
     updated = $now
-    source  = if ($downloads.source) { $downloads.source } else { 'https://nugettrends.com + nuget.org' }
+    source  = if ($downloads.source) { $downloads.source } else { 'https://www.nuget.org/packages/' + $packageId }
     points  = @($points)
 }
 $badgeOut = [ordered]@{
