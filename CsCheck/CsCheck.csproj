@@ -21,7 +21,7 @@ CsCheck also makes specification, performance and regression testing simple and 
         <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
         <PackageProjectUrl>https://github.com/AnthonyLloyd/CsCheck</PackageProjectUrl>
         <PackageIcon>CsCheck.png</PackageIcon>
-        <PackageTags>quickcheck;random;model-based;metamorphic;specification;model-checking;temporal;parallel;performance;causal-profiling;regression;testing</PackageTags>
+        <PackageTags>quickcheck;random;model-based;metamorphic;specification;model-checking;mutation-testing;temporal;parallel;performance;causal-profiling;regression;testing</PackageTags>
         <Version>5.0.2</Version>
         <PackageReleaseNotes>
 Fixed Check.Equal to compare FrozenSet, FrozenDictionary and subclasses of the known set and dictionary types as unordered collections.

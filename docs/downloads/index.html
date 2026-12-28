@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CsCheck NuGet downloads</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #24292f; --muted: #57606a; --grid: #e5e8eb;
+    --line: #2da44e; --fill: rgba(45,164,78,0.12); --dot: #2da44e;
+    --card: #f6f8fa; --border: #d0d7de; --accent: #0969da;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117; --fg: #e6edf3; --muted: #8b949e; --grid: #21262d;
+      --line: #3fb950; --fill: rgba(63,185,80,0.14); --dot: #3fb950;
+      --card: #161b22; --border: #30363d; --accent: #58a6ff;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 24px 16px 48px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 16px; }
+  h1 { font-size: 20px; margin: 0; font-weight: 600; }
+  h1 a { color: inherit; text-decoration: none; }
+  .total { font-size: 28px; font-weight: 700; color: var(--line); margin-left: auto; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .card { margin-top: 16px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 8px 4px; }
+  .ranges { display: flex; gap: 6px; padding: 4px 8px 10px; flex-wrap: wrap; }
+  .ranges button {
+    font: inherit; font-size: 13px; cursor: pointer; padding: 4px 12px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--fg); border-radius: 999px;
+  }
+  .ranges button.active { background: var(--line); border-color: var(--line); color: #fff; }
+  svg { display: block; width: 100%; height: auto; touch-action: none; }
+  .axis text { fill: var(--muted); font-size: 11px; }
+  .grid line { stroke: var(--grid); }
+  .tip {
+    position: fixed; pointer-events: none; background: var(--bg); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 8px; padding: 6px 9px; font-size: 12px;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.18); opacity: 0; transition: opacity .08s; white-space: nowrap;
+  }
+  .tip b { color: var(--line); }
+  footer { margin-top: 18px; color: var(--muted); font-size: 12px; }
+  footer a { color: var(--accent); }
+  .err { color: #cf222e; padding: 16px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1><a href="https://www.nuget.org/packages/CsCheck" target="_blank" rel="noopener">CsCheck</a> &nbsp;NuGet downloads</h1>
+    <span class="total" id="total">&hellip;</span>
+  </header>
+  <div class="sub" id="updated"></div>
+
+  <div class="card">
+    <div class="ranges" id="ranges"></div>
+    <svg id="chart" viewBox="0 0 960 420" preserveAspectRatio="xMidYMid meet" role="img" aria-label="CsCheck download history"></svg>
+  </div>
+
+  <footer>
+    Total downloads collected every 3 hours from
+    <a href="https://www.nuget.org/packages/CsCheck" target="_blank" rel="noopener">nuget.org</a>,
+    with earlier weekly history from
+    <a href="https://nugettrends.com/packages?ids=CsCheck" target="_blank" rel="noopener">NuGet Trends</a>.
+    Smoothed with a monotone cubic (PCHIP) spline.
+    <span id="src"></span>
+  </footer>
+</div>
+<div class="tip" id="tip"></div>
+
+<script>
+const GIST_RAW = "https://gist.githubusercontent.com/AnthonyLloyd/f961478260a86abb9b4a10aad2f0e86f/raw/downloads.json";
+const SVG_NS = "http://www.w3.org/2000/svg";
+const W = 960, H = 420, M = { t: 16, r: 16, b: 28, l: 56 };
+const chart = document.getElementById("chart");
+const tip = document.getElementById("tip");
+const RANGES = [["3M", 92], ["6M", 183], ["1Y", 366], ["2Y", 731], ["3Y", 1096], ["All", Infinity]];
+let ALL = [];
+let current = Infinity;
+
+const fmtFull = n => n.toLocaleString("en-US");
+const fmtShort = n => {
+  if (n >= 1e9) return (n / 1e9).toFixed(1).replace(/\.0$/, "") + "B";
+  if (n >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, "") + "K";
+  return String(n);
+};
+const fmtDate = t => new Date(t).toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" });
+
+// Fritsch-Carlson monotone cubic tangents (PCHIP): no overshoot on monotone data.
+function pchip(xs, ys) {
+  const n = xs.length, h = [], d = [];
+  for (let i = 0; i < n - 1; i++) { h[i] = xs[i + 1] - xs[i]; d[i] = (ys[i + 1] - ys[i]) / h[i]; }
+  const m = new Array(n);
+  m[0] = d[0] === undefined ? 0 : d[0];
+  m[n - 1] = d[n - 2] === undefined ? 0 : d[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    if (d[i - 1] * d[i] <= 0) { m[i] = 0; }
+    else {
+      const w1 = 2 * h[i] + h[i - 1], w2 = h[i] + 2 * h[i - 1];
+      m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
+    }
+  }
+  return m;
+}
+
+function niceTicks(min, max, count) {
+  const span = max - min || 1;
+  const step0 = span / count;
+  const mag = Math.pow(10, Math.floor(Math.log10(step0)));
+  const norm = step0 / mag;
+  const step = (norm >= 5 ? 5 : norm >= 2 ? 2 : 1) * mag;
+  const ticks = [];
+  for (let v = Math.ceil(min / step) * step; v <= max + 1e-6; v += step) ticks.push(v);
+  return ticks;
+}
+
+function el(name, attrs, parent) {
+  const n = document.createElementNS(SVG_NS, name);
+  for (const k in attrs) n.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(n);
+  return n;
+}
+
+function draw(points) {
+  chart.innerHTML = "";
+  if (points.length < 2) return;
+  const xs = points.map(p => p.x), ys = points.map(p => p.y);
+  const xMin = xs[0], xMax = xs[xs.length - 1];
+  const yMin = 0, yMax = Math.max.apply(null, ys);
+  const px = x => M.l + (x - xMin) / (xMax - xMin) * (W - M.l - M.r);
+  const py = y => H - M.b - (y - yMin) / (yMax - yMin || 1) * (H - M.t - M.b);
+
+  const grid = el("g", { class: "grid" }, chart);
+  const axis = el("g", { class: "axis" }, chart);
+
+  for (const v of niceTicks(yMin, yMax, 5)) {
+    const y = py(v);
+    el("line", { x1: M.l, y1: y, x2: W - M.r, y2: y }, grid);
+    el("text", { x: M.l - 8, y: y + 4, "text-anchor": "end" }, axis).textContent = fmtShort(v);
+  }
+  for (const v of niceTicks(xMin, xMax, Math.min(6, points.length - 1))) {
+    const x = px(v);
+    el("line", { x1: x, y1: M.t, x2: x, y2: H - M.b }, grid);
+    el("text", { x: x, y: H - M.b + 18, "text-anchor": "middle" }, axis).textContent =
+      new Date(v).toLocaleDateString("en-US", { month: "short", year: "2-digit" });
+  }
+
+  const m = pchip(xs, ys);
+  let dLine = `M ${px(xs[0])},${py(ys[0])}`;
+  for (let i = 0; i < xs.length - 1; i++) {
+    const h = xs[i + 1] - xs[i];
+    const c1x = xs[i] + h / 3, c1y = ys[i] + m[i] * h / 3;
+    const c2x = xs[i + 1] - h / 3, c2y = ys[i + 1] - m[i + 1] * h / 3;
+    dLine += ` C ${px(c1x)},${py(c1y)} ${px(c2x)},${py(c2y)} ${px(xs[i + 1])},${py(ys[i + 1])}`;
+  }
+  const base = H - M.b;
+  el("path", { d: `${dLine} L ${px(xMax)},${base} L ${px(xMin)},${base} Z`, fill: "var(--fill)", stroke: "none" }, chart);
+  el("path", { d: dLine, fill: "none", stroke: "var(--line)", "stroke-width": 2.5, "stroke-linejoin": "round" }, chart);
+
+  const hoverLine = el("line", { y1: M.t, y2: base, stroke: "var(--line)", "stroke-width": 1, "stroke-dasharray": "3 3", opacity: 0 }, chart);
+  const dot = el("circle", { r: 4.5, fill: "var(--dot)", stroke: "var(--bg)", "stroke-width": 2, opacity: 0 }, chart);
+  const hit = el("rect", { x: 0, y: 0, width: W, height: H, fill: "transparent" }, chart);
+
+  function onMove(ev) {
+    const r = chart.getBoundingClientRect();
+    const mx = (ev.clientX - r.left) / r.width * W;
+    const xv = xMin + Math.min(1, Math.max(0, (mx - M.l) / (W - M.l - M.r))) * (xMax - xMin);
+    let lo = 0, hi = points.length - 1;
+    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (xs[mid] < xv) lo = mid; else hi = mid; }
+    const i = (xv - xs[lo]) < (xs[hi] - xv) ? lo : hi;
+    const p = points[i], X = px(p.x), Y = py(p.y);
+    hoverLine.setAttribute("x1", X); hoverLine.setAttribute("x2", X); hoverLine.setAttribute("opacity", 1);
+    dot.setAttribute("cx", X); dot.setAttribute("cy", Y); dot.setAttribute("opacity", 1);
+    tip.innerHTML = `${fmtDate(p.x)}<br><b>${fmtFull(p.y)}</b> downloads`;
+    tip.style.opacity = 1;
+    let tl = ev.clientX + 14;
+    if (tl + tip.offsetWidth > window.innerWidth - 8) tl = ev.clientX - tip.offsetWidth - 14;
+    tip.style.left = tl + "px";
+    tip.style.top = (ev.clientY - 10) + "px";
+  }
+  function onLeave() { hoverLine.setAttribute("opacity", 0); dot.setAttribute("opacity", 0); tip.style.opacity = 0; }
+  hit.addEventListener("pointermove", onMove);
+  hit.addEventListener("pointerdown", onMove);
+  hit.addEventListener("pointerleave", onLeave);
+}
+
+function render() {
+  const cutoff = current === Infinity ? -Infinity : ALL[ALL.length - 1].x - current * 86400000;
+  draw(ALL.filter(p => p.x >= cutoff));
+}
+
+function buildRanges() {
+  const box = document.getElementById("ranges");
+  RANGES.forEach(([label, days]) => {
+    const b = document.createElement("button");
+    b.textContent = label;
+    if (days === current) b.className = "active";
+    b.onclick = () => {
+      current = days;
+      [...box.children].forEach(c => c.className = "");
+      b.className = "active";
+      render();
+    };
+    box.appendChild(b);
+  });
+}
+
+(async function () {
+  try {
+    const res = await fetch(GIST_RAW + "?t=" + Math.floor(Date.now() / 3.6e6), { cache: "no-store" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    ALL = (data.points || []).map(p => ({ x: Date.parse(p.t), y: Number(p.d) }))
+      .filter(p => !isNaN(p.x)).sort((a, b) => a.x - b.x);
+    if (!ALL.length) throw new Error("no data points");
+    const latest = ALL[ALL.length - 1];
+    document.getElementById("total").textContent = fmtShort(latest.y);
+    document.getElementById("updated").textContent =
+      "Total downloads \u00b7 " + fmtFull(latest.y) + " as of " + fmtDate(data.updated || latest.x);
+    document.getElementById("src").innerHTML =
+      ' \u00b7 <a href="https://gist.github.com/AnthonyLloyd/f961478260a86abb9b4a10aad2f0e86f" target="_blank" rel="noopener">data</a>';
+    buildRanges();
+    render();
+    window.addEventListener("resize", render);
+  } catch (e) {
+    chart.outerHTML = '<div class="err">Could not load download data: ' + e.message + '</div>';
+  }
+})();
+</script>
+</body>
+</html>
+
